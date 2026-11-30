@@ -19,7 +19,6 @@ type RuleRunner interface {
 	StopRule(tag string) error
 	DeleteUnit(tag string) error
 	Status(tag string) UnitStatus
-	Logs(tag string, lines int) (string, error)
 }
 
 // ProcessManager 直跑模式：tcp_pool 作为本进程子进程运行，不依赖 systemd。
@@ -217,24 +216,6 @@ func (m *ProcessManager) EnsureAlive(tag string) {
 			ne.restarts = e.restarts + 1
 		}
 	}
-}
-
-func (m *ProcessManager) Logs(tag string, lines int) (string, error) {
-	if m.run.DryRun {
-		return "[dry-run] cat " + m.logFile(tag) + "\n", nil
-	}
-	data, err := os.ReadFile(m.logFile(tag))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "（无日志）", nil
-		}
-		return "", err
-	}
-	all := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-	if len(all) > lines {
-		all = all[len(all)-lines:]
-	}
-	return strings.Join(all, "\n"), nil
 }
 
 // hasSystemd 探测本机是否有可用的 systemd（无则 slave 走直跑模式）。
