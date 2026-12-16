@@ -243,3 +243,28 @@ func TestProxyProtocolMirrorSkipsKeyForOldParser(t *testing.T) {
 		t.Fatal("mirror must contain PROXY_PROTOCOL for a current parser")
 	}
 }
+
+func TestExportDropsInactiveProxyProtocolOnUDPOnlyRule(t *testing.T) {
+	a, mux, _ := testAPI(t)
+	r := &Rule{Tag: "udp_pp", OwnerID: 1, ListenIP: "0.0.0.0", ListenPort: 28300, RemoteHost: "1.1.1.1",
+		RemoteUDPPort: 53, EnableUDP: true, ProxyProtocol: 2, DesiredState: "running"}
+	if err := a.store.UpsertRule(r); err != nil {
+		t.Fatal(err)
+	}
+	w := testCall(t, mux, "GET", "/api/rules/export", nil)
+	if w.Code != 200 {
+		t.Fatalf("export HTTP %d", w.Code)
+	}
+	var out struct {
+		Rules []ruleDTO `json:"rules"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Rules) != 1 || out.Rules[0].ProxyProtocol != 0 {
+		t.Fatalf("exported inactive PROXY protocol: %+v", out.Rules)
+	}
+	if rule, _, msg := a.checkRule(&out.Rules[0], "udp_pp"); rule == nil {
+		t.Fatalf("exported UDP-only rule does not restore: %s", msg)
+	}
+}

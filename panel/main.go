@@ -95,6 +95,7 @@ func importRelays(path string) []*Rule {
 			if r.RemoteUDPPort == 0 {
 				r.RemoteUDPPort = r.RemoteTCPPort
 			}
+			r.ProxyProtocol = ruleProxyProtocol(r) //UDP-only 规则不保留无效设置，导出后可正常恢复
 			out = append(out, r)
 		}
 	}

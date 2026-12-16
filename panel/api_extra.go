@@ -159,7 +159,7 @@ func (a *API) handleRulesExport(w http.ResponseWriter, r *http.Request) {
 			EnableTCP: rl.EnableTCP, EnableUDP: rl.EnableUDP, Advanced: rl.Advanced,
 			Remark: rl.Remark, NodeID: rl.NodeID,
 			RateLimitKBps: rl.RateLimitKBps, TrafficQuotaBytes: rl.TrafficQuotaBytes,
-			ProxyProtocol: rl.ProxyProtocol,
+			ProxyProtocol: ruleProxyProtocol(rl),
 		})
 	}
 	writeJSON(w, 200, map[string]any{"rules": out, "exported_at": time.Now().Format(time.RFC3339)})
