@@ -268,3 +268,27 @@ func TestExportDropsInactiveProxyProtocolOnUDPOnlyRule(t *testing.T) {
 		t.Fatalf("exported UDP-only rule does not restore: %s", msg)
 	}
 }
+
+func TestLocalProxyProtocolRejectedWithLegacyParser(t *testing.T) {
+	a, _, _ := testAPI(t)
+	parser := filepath.Join(t.TempDir(), "tcp-pool-parse")
+	if err := os.WriteFile(parser, []byte("#!/bin/bash\n# RATE_LIMIT_KBPS only\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a.sd.parser = parser
+	req := ruleDTO{Tag: "legacy_pp", ListenIP: "0.0.0.0", ListenPort: 28400, RemoteHost: "1.2.3.4", RemoteTCPPort: 443, EnableTCP: true, ProxyProtocol: 2}
+	if r, code, _ := a.checkRule(&req, ""); r != nil || code != 400 {
+		t.Fatal("local PROXY rule accepted although the legacy parser would drop it on relay restart")
+	}
+	req.ProxyProtocol = 0
+	if r, _, msg := a.checkRule(&req, ""); r == nil {
+		t.Fatalf("plain local rule rejected: %s", msg)
+	}
+	if err := os.WriteFile(parser, []byte("#!/bin/bash\n# PROXY_PROTOCOL\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	req.ProxyProtocol = 2
+	if r, _, msg := a.checkRule(&req, ""); r == nil {
+		t.Fatalf("refreshed parser still rejected: %s", msg)
+	}
+}

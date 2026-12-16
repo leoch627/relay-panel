@@ -236,6 +236,11 @@ func (a *API) checkRule(req *ruleDTO, existingTag string) (*Rule, int, string) {
 	if req.ProxyProtocol > 0 && !req.EnableTCP {
 		return nil, 400, "PROXY protocol 仅适用于 TCP 转发，请先启用 TCP"
 	}
+	// 本机规则还会写 relays.conf 镜像；旧版 relay CLI 解析器不认识该键，镜像只能省略它，
+	// 之后用 relay 命令重启会悄悄丢掉 PROXY 头，所以这种情况下直接拒绝。
+	if req.ProxyProtocol > 0 && req.NodeID == 0 && !a.sd.mirrorProxyProtocol() {
+		return nil, 400, "本机装有旧版 relay CLI 解析器，无法保存 PROXY protocol；请重新执行 panel_install.sh 刷新后再试"
+	}
 	if req.NodeID != 0 {
 		n := a.store.GetNode(req.NodeID)
 		if n == nil || n.Deleting {
