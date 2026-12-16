@@ -141,7 +141,7 @@ leftovers=("$TCPPool_BIN".install.*)
         self.run_helpers(r'''
 printf old > "$TCPPool_BIN"
 ln "$TCPPool_BIN" "$TEST_DIR/previous-inode"
-printf '#!/bin/sh\necho udp_rate_limit\n' > "$SRC_DIR/dist/tcp_pool-linux-amd64"
+printf '#!/bin/sh\necho udp_rate_limit proxy_protocol\n' > "$SRC_DIR/dist/tcp_pool-linux-amd64"
 chmod +x "$SRC_DIR/dist/tcp_pool-linux-amd64"
 gcc() { return 1; }
 install_tcp_pool
@@ -154,7 +154,7 @@ tcp_pool_has_features "$TCPPool_BIN"
         self.run_helpers(r'''
 gcc() {
     while [ "$1" != -o ]; do shift; done
-    printf '#!/bin/sh\necho udp_rate_limit\n' > "$2"
+    printf '#!/bin/sh\necho udp_rate_limit proxy_protocol\n' > "$2"
 }
 install_tcp_pool
 [ "$TCPPOOL_UPDATED" = 1 ]

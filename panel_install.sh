@@ -102,9 +102,9 @@ if [ "$PANEL_SLAVE" != "1" ]; then
 fi
 
 # ---------- 安装底层 tcp_pool ----------
-# 面板需要 UDP 双向限速特性（tcp_pool v1.8+），安装时以 --version 输出确认
+# 面板需要 PROXY protocol 特性（同时包含 UDP 双向限速），安装时以 --version 输出确认
 tcp_pool_has_features() {
-    "$1" --version 2>/dev/null | grep -q "udp_rate_limit"
+    "$1" --version 2>/dev/null | grep -q "proxy_protocol"
 }
 
 install_binary_atomic() {
