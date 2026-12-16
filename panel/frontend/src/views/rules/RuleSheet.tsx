@@ -10,7 +10,7 @@ import { Label } from "@/components/ui/label";
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { NodeSelect } from "@/components/node-select";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { RATE_UNITS, autoTag, pickFreePort, rateFromKBps, rateToKBps, splitHostPort, type RateUnit } from "@/lib/ruleForm";
+import { RATE_UNITS, applyPastedPort, autoTag, listenersConflict, pickFreePort, rateError, rateFromKBps, rateToKBps, splitHostPort, type RateUnit } from "@/lib/ruleForm";
 
 export type SheetMode = "create" | "edit" | "duplicate";
 
@@ -105,22 +105,27 @@ export function RuleSheet({ open, mode, rule, nodes, rules, onClose, onSaved }: 
 
   const set = <K extends keyof RuleForm>(k: K, v: RuleForm[K]) => setF((p) => ({ ...p, [k]: v }));
 
-  // 同一节点上已占用的监听端口（编辑时排除自己）
+  // 同一节点上已占用的监听端口（编辑时排除自己），只用于随机挑空闲端口
   const usedPorts = useMemo(() => rules.filter((r) => String(r.node_id) === f.node_id && (!editing || r.tag !== rule?.tag)).map((r) => r.listen_port), [rules, f.node_id, editing, rule]);
   const nodeName = f.node_id === "0" ? "local" : nodes.find((n) => String(n.id) === f.node_id)?.name || "";
   const suggestedTag = isPort(f.listen_port) ? autoTag(nodeName, f.listen_port, rules.map((r) => r.tag)) : "";
   const tagValue = editing ? f.tag.trim() : f.tag.trim() || suggestedTag;
   const rateKB = rateToKBps(f.rate_limit, f.rate_unit);
+  const rateErr = rateError(f.rate_limit, f.rate_unit);
+  // 和服务端同样的冲突规则：协议和监听地址都重叠才算占用
+  const conflictWith = useMemo(() => {
+    if (!isPort(f.listen_port)) return undefined;
+    const me = { node_id: Number(f.node_id) || 0, listen_ip: f.listen_ip.trim(), listen_port: Number(f.listen_port), enable_tcp: f.enable_tcp, enable_udp: f.enable_udp };
+    return rules.find((r) => (!editing || r.tag !== rule?.tag) && listenersConflict(me, { ...r, node_id: r.node_id || 0 }));
+  }, [rules, f.node_id, f.listen_ip, f.listen_port, f.enable_tcp, f.enable_udp, editing, rule]);
 
   // 远端地址粘贴成 1.2.3.4:443 时自动拆出端口
   const onHostBlur = () => {
     const hp = splitHostPort(f.remote_host);
     if (!hp) return;
-    setF((p) => ({
-      ...p, remote_host: hp.host,
-      remote_tcp_port: p.enable_tcp && !p.remote_tcp_port ? hp.port : p.remote_tcp_port,
-      remote_udp_port: !p.enable_tcp && p.enable_udp && !p.remote_udp_port ? hp.port : p.remote_udp_port,
-    }));
+    const { next, keptUdp } = applyPastedPort({ ...f, remote_host: hp.host }, hp.port);
+    setF(next);
+    if (keptUdp) toast.info(`远端 TCP 端口已改为 ${hp.port}`, { description: `UDP 端口仍是单独设置的 ${f.remote_udp_port}，需要的话一起改。` });
   };
 
   const errors = useMemo(() => {
@@ -128,19 +133,19 @@ export function RuleSheet({ open, mode, rule, nodes, rules, onClose, onSaved }: 
     if (f.tag.trim() && !TAG_RE.test(f.tag.trim())) e.tag = "字母、数字、下划线或横杠，1-32 位";
     else if (!editing && f.tag.trim() && rules.some((r) => r.tag === f.tag.trim())) e.tag = "这个标签已被使用";
     if (!isPort(f.listen_port)) e.listen_port = "端口需在 1-65535";
-    else if (usedPorts.includes(Number(f.listen_port))) e.listen_port = "该节点上这个端口已被其他转发占用";
+    else if (conflictWith) e.listen_port = `和转发 ${conflictWith.tag} 的监听冲突`;
     if (!f.remote_host.trim()) e.remote_host = "请填写落地机 IP 或域名";
     else if (/\s/.test(f.remote_host.trim()) || (splitHostPort(f.remote_host) && !f.remote_host.trim().startsWith("["))) e.remote_host = "地址里不要带端口，端口填在下面";
     if (!f.enable_tcp && !f.enable_udp) e.enable_tcp = "TCP / UDP 至少启用一个";
     if (f.enable_tcp && !isPort(f.remote_tcp_port)) e.remote_tcp_port = "端口需在 1-65535";
     if (f.enable_udp && (f.remote_udp_port || !f.enable_tcp) && !isPort(f.remote_udp_port)) e.remote_udp_port = "端口需在 1-65535";
-    if (rateKB === null) e.rate_limit = "请输入非负数字";
+    if (rateErr) e.rate_limit = rateErr;
     if (f.traffic_quota_gb && !(Number(f.traffic_quota_gb) >= 0)) e.traffic_quota_gb = "请输入非负数";
     if (nodes.some((n) => String(n.id) === f.node_id && n.deleting)) e.node_id = "该节点正在清理，请选择其他节点";
     const badAdv = Object.entries(f.advanced).find(([, v]) => v !== "" && !/^\d+$/.test(v));
     if (badAdv) e.advanced = `${badAdv[0]} 需为非负整数`;
     return e;
-  }, [f, nodes, rules, editing, usedPorts, rateKB]);
+  }, [f, nodes, rules, editing, conflictWith, rateErr]);
   const err = (k: keyof RuleForm) => (submitted ? errors[k] : undefined);
   const advCount = Object.values(f.advanced).filter((v) => v !== "").length;
 

@@ -647,7 +647,8 @@ func rulesConflict(a, b *Rule) bool {
 	if !(a.EnableTCP && b.EnableTCP || a.EnableUDP && b.EnableUDP) {
 		return false
 	}
-	return a.ListenIP == b.ListenIP || a.ListenIP == "::" || b.ListenIP == "::" ||
+	// 按解析后的 IP 比较，同一个 IPv6 地址的不同写法（::1 与 0:0:0:0:0:0:0:1）也算同一个监听
+	return sameIP(a.ListenIP, b.ListenIP) || isAnyV6(a.ListenIP) || isAnyV6(b.ListenIP) ||
 		(!isIPv6(a.ListenIP) && !isIPv6(b.ListenIP) && (isWildcardIP(a.ListenIP) || isWildcardIP(b.ListenIP)))
 }
 

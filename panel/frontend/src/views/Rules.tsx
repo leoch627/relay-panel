@@ -33,10 +33,11 @@ type StatusFilter = "all" | "running" | "stopped" | "issue";
 const STATUS_FILTERS: StatusFilter[] = ["all", "running", "stopped", "issue"];
 const SORT_KEYS: SortKey[] = ["tag", "port", "traffic", "latency", "node"];
 
-// 入口地址：节点设置了入口地址就用它；本机规则用当前访问面板的域名
+// 入口地址：节点设置了入口地址就用它；否则用具体的监听 IP；本机规则监听全部网卡时退回到面板域名
 function ruleEntry(r: Rule, node?: NodeInfo) {
-  const addr = r.node_id === 0 ? location.hostname : node?.address;
-  return entryAddress(r.listen_ip, r.listen_port, addr);
+  return r.node_id === 0
+    ? entryAddress(r.listen_ip, r.listen_port, undefined, location.hostname)
+    : entryAddress(r.listen_ip, r.listen_port, node?.address);
 }
 
 async function copyEntry(r: Rule, node?: NodeInfo) {

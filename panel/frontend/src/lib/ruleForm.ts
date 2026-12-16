@@ -57,6 +57,14 @@ export function rateToKBps(value: string, unit: RateUnit): number | null {
   return Math.round(kb);
 }
 
+// 正数但换算后取整为 0 时会变成"不限速"，要单独拦下
+export function rateError(value: string, unit: RateUnit): string | null {
+  const kb = rateToKBps(value, unit);
+  if (kb === null) return "请输入非负数字";
+  if (kb === 0 && Number(value.trim()) > 0) return unit === "kbs" ? "限速最小 1 KB/s，填 0 或留空表示不限速" : "限速太小，最小约 0.008 Mbps（1 KB/s），填 0 或留空表示不限速";
+  return null;
+}
+
 // 已有限速换算成表单显示：能整除就用 Mbps，否则退回 KB/s，保证编辑时不改变原值
 export function rateFromKBps(kbps: number): { value: string; unit: RateUnit } {
   if (!kbps) return { value: "", unit: "mbps" };
@@ -102,10 +110,37 @@ export function sortRules<T extends SortableRule>(rules: T[], key: SortKey | nul
 }
 
 // 用户连接这条转发时用的入口地址：优先用节点上设置的入口地址（NAT 机器的内网监听 IP 对外没用），
-// 没设置时退回到具体的监听 IP
-export function entryAddress(listenIP: string, port: number, nodeAddress: string | undefined): string | null {
+// 没设置时退回到具体的监听 IP，监听全部网卡时再退回到 fallbackHost（本机规则用面板域名）
+export function entryAddress(listenIP: string, port: number, nodeAddress: string | undefined, fallbackHost?: string): string | null {
   const wildcard = !listenIP || listenIP === "0.0.0.0" || listenIP === "::";
-  const host = nodeAddress || (wildcard ? "" : listenIP);
+  const host = nodeAddress || (wildcard ? fallbackHost || "" : listenIP);
   if (!host) return null;
   return host.includes(":") && !host.startsWith("[") ? `[${host}]:${port}` : `${host}:${port}`;
+}
+
+// 与服务端 rulesConflict 保持一致：同节点同端口，且协议有重叠、监听地址有重叠才算冲突
+export interface Listener { node_id: number; listen_ip: string; listen_port: number; enable_tcp: boolean; enable_udp: boolean }
+const isWildcardIP = (ip: string) => ip === "0.0.0.0" || ip === "::";
+const isIPv6 = (ip: string) => ip.includes(":");
+export function listenersConflict(a: Listener, b: Listener): boolean {
+  if (a.node_id !== b.node_id || a.listen_port !== b.listen_port) return false;
+  if (!((a.enable_tcp && b.enable_tcp) || (a.enable_udp && b.enable_udp))) return false;
+  const x = a.listen_ip || "0.0.0.0", y = b.listen_ip || "0.0.0.0";
+  return x === y || x === "::" || y === "::" || (!isIPv6(x) && !isIPv6(y) && (isWildcardIP(x) || isWildcardIP(y)));
+}
+
+// 远端地址粘贴成 host:port 后，端口写进对应协议：开了 TCP 就改 TCP 端口；只开 UDP 就改 UDP 端口。
+// 同时开 TCP 和 UDP 且 UDP 单独填了端口时保留 UDP 的设置，返回 keptUdp 提示用户。
+export interface RemotePorts { enable_tcp: boolean; enable_udp: boolean; remote_tcp_port: string; remote_udp_port: string }
+export function applyPastedPort<T extends RemotePorts>(f: T, port: string): { next: T; keptUdp: boolean } {
+  if (f.enable_tcp) {
+    // UDP 端口和原 TCP 端口一样时视为"跟随 TCP"，一起改
+    // UDP 关着时只改 TCP，保留 UDP 里原来的值，重新打开 UDP 时不会被悄悄改掉
+    if (!f.enable_udp) return { next: { ...f, remote_tcp_port: port }, keptUdp: false };
+    const follows = !f.remote_udp_port || Number(f.remote_udp_port) === Number(f.remote_tcp_port);
+    if (follows) return { next: { ...f, remote_tcp_port: port, remote_udp_port: f.remote_udp_port ? port : "" }, keptUdp: false };
+    return { next: { ...f, remote_tcp_port: port }, keptUdp: f.remote_udp_port !== port };
+  }
+  if (f.enable_udp) return { next: { ...f, remote_udp_port: port }, keptUdp: false };
+  return { next: { ...f, remote_tcp_port: port }, keptUdp: false };
 }
