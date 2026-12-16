@@ -104,6 +104,11 @@ test("a pasted host:port updates the port of the active protocol", () => {
   assert.deepEqual(applyPastedPort(both, "8443"), { next: { ...both, remote_tcp_port: "8443" }, keptUdp: false });
   const follows = { enable_tcp: true, enable_udp: true, remote_tcp_port: "443", remote_udp_port: "443" };
   assert.deepEqual(applyPastedPort(follows, "8443"), { next: { ...follows, remote_tcp_port: "8443", remote_udp_port: "8443" }, keptUdp: false });
+  const zeros = { enable_tcp: true, enable_udp: true, remote_tcp_port: "443", remote_udp_port: "00443" };
+  assert.deepEqual(applyPastedPort(zeros, "8443").next.remote_udp_port, "8443");
+  // UDP switched off keeps its own port so re-enabling it doesn't silently change it
+  const udpOff = { enable_tcp: true, enable_udp: false, remote_tcp_port: "443", remote_udp_port: "5353" };
+  assert.deepEqual(applyPastedPort(udpOff, "8443"), { next: { ...udpOff, remote_tcp_port: "8443" }, keptUdp: false });
   const override = { enable_tcp: true, enable_udp: true, remote_tcp_port: "443", remote_udp_port: "4443" };
   const r = applyPastedPort(override, "8443");
   assert.equal(r.next.remote_tcp_port, "8443");

@@ -135,8 +135,10 @@ export interface RemotePorts { enable_tcp: boolean; enable_udp: boolean; remote_
 export function applyPastedPort<T extends RemotePorts>(f: T, port: string): { next: T; keptUdp: boolean } {
   if (f.enable_tcp) {
     // UDP 端口和原 TCP 端口一样时视为"跟随 TCP"，一起改
-    const follows = !f.remote_udp_port || f.remote_udp_port === f.remote_tcp_port;
-    if (!f.enable_udp || follows) return { next: { ...f, remote_tcp_port: port, remote_udp_port: f.remote_udp_port ? port : "" }, keptUdp: false };
+    // UDP 关着时只改 TCP，保留 UDP 里原来的值，重新打开 UDP 时不会被悄悄改掉
+    if (!f.enable_udp) return { next: { ...f, remote_tcp_port: port }, keptUdp: false };
+    const follows = !f.remote_udp_port || Number(f.remote_udp_port) === Number(f.remote_tcp_port);
+    if (follows) return { next: { ...f, remote_tcp_port: port, remote_udp_port: f.remote_udp_port ? port : "" }, keptUdp: false };
     return { next: { ...f, remote_tcp_port: port }, keptUdp: f.remote_udp_port !== port };
   }
   if (f.enable_udp) return { next: { ...f, remote_udp_port: port }, keptUdp: false };

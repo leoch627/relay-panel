@@ -211,6 +211,8 @@ func (a *API) checkRule(req *ruleDTO, existingTag string) (*Rule, int, string) {
 	if !validLocalIP(req.ListenIP) {
 		return nil, 400, "监听 IP 不合法（支持 IPv4/IPv6 地址）"
 	}
+	// 存成规范写法，避免同一地址的不同写法绕过冲突检查
+	req.ListenIP = net.ParseIP(req.ListenIP).String()
 	if !validPort(req.ListenPort) {
 		return nil, 400, "监听端口需在 1-65535"
 	}

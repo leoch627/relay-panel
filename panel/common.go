@@ -93,7 +93,22 @@ func validLocalIP(s string) bool {
 	return net.ParseIP(s) != nil
 }
 
-func isWildcardIP(s string) bool { return s == "0.0.0.0" || s == "::" }
+func isWildcardIP(s string) bool {
+	ip := net.ParseIP(s)
+	return ip != nil && ip.IsUnspecified()
+}
+
+// isAnyV6 reports whether s is the IPv6 unspecified address (::), which overlaps every listener.
+func isAnyV6(s string) bool { return isWildcardIP(s) && isIPv6(s) }
+
+// sameIP compares two listen addresses by value, so different spellings of one address match.
+func sameIP(a, b string) bool {
+	if a == b {
+		return true
+	}
+	x, y := net.ParseIP(a), net.ParseIP(b)
+	return x != nil && y != nil && x.Equal(y) && isIPv6(a) == isIPv6(b)
+}
 
 func isIPv6(s string) bool {
 	ip := net.ParseIP(s)
