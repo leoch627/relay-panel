@@ -801,6 +801,7 @@ func (a *API) Register(mux *http.ServeMux) {
 	// 节点（主从）
 	mux.HandleFunc("GET /api/nodes", a.handleNodesList)
 	mux.HandleFunc("POST /api/nodes", a.handleNodeCreate)
+	mux.HandleFunc("PUT /api/nodes/{id}", a.handleNodeUpdate)
 	mux.HandleFunc("DELETE /api/nodes/{id}", a.handleNodeDelete)
 	mux.HandleFunc("POST /api/nodes/{id}/key", a.handleNodeRegenKey)
 	mux.HandleFunc("POST /api/nodes/upgrade", a.handleNodesUpgrade)

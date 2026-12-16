@@ -11,7 +11,7 @@ export interface Rule {
   status: UnitStatus; stats: RuleStats; probe?: ProbeResult | null; owner: string; node_name: string; my_rule: boolean;
 }
 export interface NodeInfo {
-  id: number; name: string; key?: string; online: boolean; deleting?: boolean; last_seen: string; rule_count: number;
+  id: number; name: string; key?: string; online: boolean; deleting?: boolean; last_seen: string; rule_count: number; address?: string;
   report: { at: string; machine: MachineInfo; tcp_pool: string; panel: string; statuses: Record<string, UnitStatus>; stats?: Record<string, RuleStats> };
 }
 export interface MachineInfo { kernel?: string; hostname?: string; os?: string; cpu_cores?: number; load_avg?: string; mem_total?: number; mem_avail?: number }
@@ -42,15 +42,34 @@ export interface UpdateInfo {
 }
 
 let onUnauthorized: (() => void) | null = null;
+
+// 顶栏"实时同步"指示：记录最近一次请求是否连上了主控，而不是永远显示绿色
+export interface SyncState { ok: boolean; at: number; error?: string }
+let syncState: SyncState = { ok: true, at: 0 };
+const syncListeners = new Set<(s: SyncState) => void>();
+function setSync(next: SyncState) {
+  if (next.ok === syncState.ok && next.error === syncState.error && next.at - syncState.at < 1000) return;
+  syncState = next;
+  syncListeners.forEach((fn) => fn(next));
+}
+export function getSync() { return syncState; }
+export function subscribeSync(fn: (s: SyncState) => void) { syncListeners.add(fn); return () => { syncListeners.delete(fn); }; }
 export function setOnUnauthorized(fn: () => void) { onUnauthorized = fn; }
 
 export async function api<T = any>(path: string, opts: { method?: string; body?: any; signal?: AbortSignal } = {}): Promise<T> {
-  const res = await fetch(path, {
-    method: opts.method || (opts.body ? "POST" : "GET"),
-    headers: opts.body ? { "Content-Type": "application/json" } : undefined,
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
-    signal: opts.signal,
-  });
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method: opts.method || (opts.body ? "POST" : "GET"),
+      headers: opts.body ? { "Content-Type": "application/json" } : undefined,
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+      signal: opts.signal,
+    });
+  } catch (e) {
+    if (!opts.signal?.aborted) setSync({ ok: false, at: Date.now(), error: "连不上主控" });
+    throw e;
+  }
+  setSync(res.status >= 502 ? { ok: false, at: Date.now(), error: `主控返回 ${res.status}` } : { ok: true, at: Date.now() });
   const data = await res.json().catch(() => ({}) as any);
   if (res.status === 401) {
     if (onUnauthorized) onUnauthorized();
