@@ -87,6 +87,11 @@ static bool cfg_enable_udp = true; //面板按规则启用/禁用 UDP 转发
 static int cfg_stats_interval = 30; //统计文件写入周期（秒），0关闭
 static int cfg_rate_limit_kbps = 0; //实例级限速（KB/s，双向各自限制），0不限
 static char *cfg_stats_file = NULL; //统计JSON输出文件
+static int cfg_proxy_protocol = 0; //PROXY protocol：0关闭，1=v1文本，2=v2二进制（仅TCP）
+
+#define PROXY_HDR_MAX 108 //v1最长107字节（含\r\n），v2 IPv6为52字节
+//落地端（xray 使用 go-proxyproto）默认10秒内读不到头就断开，预连接必须在此之前被取用或轮换
+#define PROXY_PRECONNECT_TTL_MS 8000
 
 #define TCP_POOL_VERSION "v1.8"
 
@@ -298,6 +303,11 @@ static void load_runtime_config(void) {
     cfg_stats_interval = parse_env_int("STATS_INTERVAL", 30, 0, 3600);
     cfg_rate_limit_kbps = parse_env_int("RATE_LIMIT_KBPS", 0, 0, 10000000);
     cfg_stats_file = getenv("STATS_FILE");
+    cfg_proxy_protocol = parse_env_int("PROXY_PROTOCOL", 0, 0, 2);
+    if (cfg_proxy_protocol > 0 && cfg_preconnect_ttl_ms > PROXY_PRECONNECT_TTL_MS) {
+        //开启PROXY protocol后预连接在分配前不写任何字节，落地端会按读头超时关闭空闲连接
+        cfg_preconnect_ttl_ms = PROXY_PRECONNECT_TTL_MS;
+    }
     LOG_ENABLE = parse_env_bool("LOG_ENABLE", true);
 }
 
@@ -406,6 +416,95 @@ static bool tcp_socket_dead_fast(int fd) {
     if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err != 0) return true;
 
     return false;
+}
+
+//PROXY protocol 头。src=客户端地址，dst=中转机本地接入地址（accept 后 getsockname）。
+//IPv4-mapped IPv6 地址（双栈监听 :: 时的 IPv4 客户端）按 IPv4 输出。
+//地址族无法表达时 v1 输出 UNKNOWN、v2 输出 LOCAL，落地端按 TCP 对端地址处理。
+//返回头长度，失败返回 0。
+static void proxy_unmap_v4(const struct sockaddr_storage *in, struct sockaddr_storage *out) {
+    memcpy(out, in, sizeof(*out));
+    if (in->ss_family != AF_INET6) return;
+    const struct sockaddr_in6 *v6 = (const struct sockaddr_in6*)in;
+    if (!IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr)) return;
+    struct sockaddr_in v4;
+    memset(&v4, 0, sizeof(v4));
+    v4.sin_family = AF_INET;
+    v4.sin_port = v6->sin6_port;
+    memcpy(&v4.sin_addr, &v6->sin6_addr.s6_addr[12], 4);
+    memset(out, 0, sizeof(*out));
+    memcpy(out, &v4, sizeof(v4));
+}
+
+static size_t proxy_build_header(int version,
+                                 const struct sockaddr_storage *src_in,
+                                 const struct sockaddr_storage *dst_in,
+                                 uint8_t *out, size_t cap) {
+    static const uint8_t v2sig[12] = {0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D,
+                                      0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A};
+    struct sockaddr_storage src, dst;
+    proxy_unmap_v4(src_in, &src);
+    proxy_unmap_v4(dst_in, &dst);
+    int fam = src.ss_family;
+    bool known = (fam == AF_INET || fam == AF_INET6) && dst.ss_family == fam;
+
+    if (version == 1) {
+        if (!known) {
+            int n = snprintf((char*)out, cap, "PROXY UNKNOWN\r\n");
+            return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
+        }
+        char sip[INET6_ADDRSTRLEN], dip[INET6_ADDRSTRLEN];
+        unsigned sport, dport;
+        if (fam == AF_INET) {
+            const struct sockaddr_in *s4 = (const struct sockaddr_in*)&src;
+            const struct sockaddr_in *d4 = (const struct sockaddr_in*)&dst;
+            if (!inet_ntop(AF_INET, &s4->sin_addr, sip, sizeof(sip)) ||
+                !inet_ntop(AF_INET, &d4->sin_addr, dip, sizeof(dip))) return 0;
+            sport = ntohs(s4->sin_port);
+            dport = ntohs(d4->sin_port);
+        } else {
+            const struct sockaddr_in6 *s6 = (const struct sockaddr_in6*)&src;
+            const struct sockaddr_in6 *d6 = (const struct sockaddr_in6*)&dst;
+            if (!inet_ntop(AF_INET6, &s6->sin6_addr, sip, sizeof(sip)) ||
+                !inet_ntop(AF_INET6, &d6->sin6_addr, dip, sizeof(dip))) return 0;
+            sport = ntohs(s6->sin6_port);
+            dport = ntohs(d6->sin6_port);
+        }
+        int n = snprintf((char*)out, cap, "PROXY %s %s %s %u %u\r\n",
+                         fam == AF_INET ? "TCP4" : "TCP6", sip, dip, sport, dport);
+        return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
+    }
+
+    if (version != 2 || cap < 16 + 36) return 0;
+    memcpy(out, v2sig, sizeof(v2sig));
+    size_t alen = 0;
+    if (!known) {
+        out[12] = 0x20; //v2 LOCAL
+        out[13] = 0x00; //UNSPEC
+    } else if (fam == AF_INET) {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in*)&src;
+        const struct sockaddr_in *d4 = (const struct sockaddr_in*)&dst;
+        out[12] = 0x21; //v2 PROXY
+        out[13] = 0x11; //TCP over IPv4
+        memcpy(out + 16, &s4->sin_addr, 4);
+        memcpy(out + 20, &d4->sin_addr, 4);
+        memcpy(out + 24, &s4->sin_port, 2); //sin_port 已是网络字节序
+        memcpy(out + 26, &d4->sin_port, 2);
+        alen = 12;
+    } else {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6*)&src;
+        const struct sockaddr_in6 *d6 = (const struct sockaddr_in6*)&dst;
+        out[12] = 0x21;
+        out[13] = 0x21; //TCP over IPv6
+        memcpy(out + 16, &s6->sin6_addr, 16);
+        memcpy(out + 32, &d6->sin6_addr, 16);
+        memcpy(out + 48, &s6->sin6_port, 2);
+        memcpy(out + 50, &d6->sin6_port, 2);
+        alen = 36;
+    }
+    out[14] = (uint8_t)(alen >> 8);
+    out[15] = (uint8_t)(alen & 0xff);
+    return 16 + alen;
 }
 
 //预链接池
@@ -544,6 +643,8 @@ typedef struct Conn {
     uint64_t half_close_since;//进入半关闭态的时间
     uint32_t events_l, events_r; //已注册的epoll事件，避免无条件MOD重新触发
     bool repoll_l, repoll_r;     //本轮达到搬运预算，需要继续处理可读数据
+    uint8_t pp_buf[PROXY_HDR_MAX]; //待写入远端的PROXY头
+    uint8_t pp_len, pp_off;        //头长度/已写入长度；pp_off<pp_len 时不读取客户端数据
 } Conn;
 
 static int epfd;
@@ -628,6 +729,9 @@ static void conn_watch(Conn *c) {
     uint32_t ev_r = EPOLLET;
 
     if (c->connecting) {
+        ev_r |= EPOLLOUT | EPOLLRDHUP;
+    } else if (c->pp_off < c->pp_len) {
+        //PROXY头尚未完整写出：只等远端可写，客户端数据留在内核缓冲区，保证头先于任何数据
         ev_r |= EPOLLOUT | EPOLLRDHUP;
     } else {
         //限速令牌耗尽的方向不注册读事件，主循环补充令牌后会重新触发
@@ -892,9 +996,22 @@ static void ensure_stats_dir(void) {
     free(dir);
 }
 
+//把PROXY头写到远端。返回1已写完，0等待可写，-1出错。头不计入转发流量统计与限速。
+static int proxy_flush(Conn *c) {
+    while (c->pp_off < c->pp_len) {
+        ssize_t n = send(c->fd_r, c->pp_buf + c->pp_off, (size_t)(c->pp_len - c->pp_off),
+                         MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n > 0) { c->pp_off = (uint8_t)(c->pp_off + n); continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+        return -1;
+    }
+    return 1;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--version") == 0) {
-        printf("tcp_pool %s (features: enable_tcp, enable_udp, stats, rate_limit, udp_rate_limit)\n", TCP_POOL_VERSION);
+        printf("tcp_pool %s (features: enable_tcp, enable_udp, stats, rate_limit, udp_rate_limit, proxy_protocol)\n", TCP_POOL_VERSION);
         return 0;
     }
 
@@ -944,6 +1061,10 @@ int main(int argc, char **argv) {
     printf("Runtime: pool=%d refill=%d splice=%zu backlog=%d udp_buf=%d rate=%dKB/s stats=%ds log=%s\n",
            cfg_pool_size, cfg_refill_batch, cfg_splice_chunk, cfg_listen_backlog,
            cfg_udp_socket_buffer, cfg_rate_limit_kbps, cfg_stats_interval, LOG_ENABLE ? "on" : "off");
+    if (cfg_proxy_protocol > 0) {
+        printf("PROXY protocol: v%d (TCP only, preconnect ttl=%dms)\n",
+               cfg_proxy_protocol, cfg_preconnect_ttl_ms);
+    }
     if (resolve_addr(LOCAL_IP, LOCAL_PORT,
                      cfg_enable_tcp ? SOCK_STREAM : SOCK_DGRAM,
                      &local_bind_addr, &local_bind_addrlen) != 0) {
@@ -1049,12 +1170,34 @@ int main(int argc, char **argv) {
             //TCP连接接入，然后递给它一个已经创建好的预链接
             if (tagp == NULL) {
                 while (1) {
-                    int cli = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK);
+                    struct sockaddr_storage peer_addr;
+                    socklen_t peer_len = sizeof(peer_addr);
+                    int cli = accept4(listen_fd, (struct sockaddr*)&peer_addr, &peer_len, SOCK_NONBLOCK);
                     if (cli < 0) {
                         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                         break;
                     }
                     set_tcp_socket_options(cli);
+
+                    //先生成PROXY头，失败时不占用预连接
+                    uint8_t pp_hdr[PROXY_HDR_MAX];
+                    size_t pp_hdr_len = 0;
+                    if (cfg_proxy_protocol > 0) {
+                        struct sockaddr_storage local_addr;
+                        socklen_t local_len = sizeof(local_addr);
+                        memset(&local_addr, 0, sizeof(local_addr));
+                        if (getsockname(cli, (struct sockaddr*)&local_addr, &local_len) != 0) {
+                            close(cli);
+                            continue;
+                        }
+                        pp_hdr_len = proxy_build_header(cfg_proxy_protocol, &peer_addr, &local_addr,
+                                                        pp_hdr, sizeof(pp_hdr));
+                        if (pp_hdr_len == 0) {
+                            log_enqueue("PROXY header build failed");
+                            close(cli);
+                            continue;
+                        }
+                    }
 
                     int rem = -1;
                     if (cfg_pool_size > 0) {
@@ -1091,6 +1234,10 @@ int main(int argc, char **argv) {
                     c->pipe_r2l[0] = c->pipe_r2l[1] = -1;
                     c->last_l2r = c->last_r2l = now;
                     c->half_close_since = 0;
+                    if (pp_hdr_len > 0) {
+                        memcpy(c->pp_buf, pp_hdr, pp_hdr_len);
+                        c->pp_len = (uint8_t)pp_hdr_len;
+                    }
                     g_conn_total++;
                     g_conns_active++;
 
@@ -1101,6 +1248,15 @@ int main(int argc, char **argv) {
                     }
                     grow_pipe_capacity(c->pipe_l2r);
                     grow_pipe_capacity(c->pipe_r2l);
+
+                    //预连接已建立：立即写PROXY头（此前该连接上未写过任何字节）；
+                    //直连的连接在 connect 完成后再写
+                    if (!c->connecting && proxy_flush(c) < 0) {
+                        log_enqueue("PROXY header write failed");
+                        conn_close(c);
+                        free(c);
+                        continue;
+                    }
 
                     conn_watch(c);
                     if (c->closed) {
@@ -1149,6 +1305,11 @@ int main(int argc, char **argv) {
 
                     // connect 成功
                     c->connecting = false;
+                    if (proxy_flush(c) < 0) {
+                        log_enqueue("PROXY header write failed");
+                        conn_close(c);
+                        continue;
+                    }
 
                     conn_watch(c); // 切换为正常读写监听
                 }
@@ -1162,6 +1323,18 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (c->connecting) continue; //连接成功之前不向远端搬运数据
+            if (c->pp_off < c->pp_len) {//PROXY头写完之前不搬运任何数据
+                int pr = proxy_flush(c);
+                if (pr < 0) {
+                    log_enqueue("PROXY header write failed");
+                    conn_close(c);
+                    continue;
+                }
+                if (pr == 0) {
+                    conn_watch(c);
+                    continue;
+                }
+            }
             //EPOLLRDHUP/EPOLLHUP不再立即关闭，留给pump处理EOF和半关闭
 
             pump_status_t st1 = PUMP_OK, st2 = PUMP_OK;

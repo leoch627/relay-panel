@@ -14,10 +14,24 @@ type SystemdManager struct {
 	run        *Runner
 	confDir    string
 	relaysConf string
+	bin        string
 }
 
 func NewSystemdManager(run *Runner, p Paths) *SystemdManager {
-	return &SystemdManager{run: run, confDir: p.ConfDir, relaysConf: p.RelaysConf}
+	return &SystemdManager{run: run, confDir: p.ConfDir, relaysConf: p.RelaysConf, bin: p.TCPPoolBin}
+}
+
+// KernelSupportsProxyProtocol 检查本机 tcp_pool 能否发送 PROXY 头。主控在线升级不会更新本机内核，
+// 旧内核会忽略 PROXY_PROTOCOL，所以只在 --version 明确列出特性且不含 proxy_protocol 时返回 false。
+func (m *SystemdManager) KernelSupportsProxyProtocol() bool {
+	if m.run == nil || m.run.DryRun || m.bin == "" {
+		return true
+	}
+	out, _, err := m.run.Run(m.bin, "--version")
+	if err != nil || !strings.Contains(out, "features:") {
+		return true
+	}
+	return strings.Contains(out, kernelFeatureProxyProtocol)
 }
 
 const serviceTemplate = `[Unit]
@@ -63,6 +77,10 @@ func (m *SystemdManager) EnvFileContent(r *Rule) string {
 	if r.RateLimitKBps > 0 {
 		fmt.Fprintf(&b, "RATE_LIMIT_KBPS=%d\n", r.RateLimitKBps)
 	}
+	//关闭时不写，老规则生成的配置与升级前逐字相同，实例无需因此重启
+	if pp := ruleProxyProtocol(r); pp > 0 {
+		fmt.Fprintf(&b, "PROXY_PROTOCOL=%d\n", pp)
+	}
 	for _, k := range advancedOrder {
 		if v, ok := r.Advanced[k]; ok {
 			fmt.Fprintf(&b, "%s=%d\n", k, v)
@@ -85,6 +103,9 @@ func relaysMirror(rules []*Rule) string {
 		fmt.Fprintf(&b, "ENABLE_TCP=%d\n", b2i(r.EnableTCP))
 		fmt.Fprintf(&b, "ENABLE_UDP=%d\n", b2i(r.EnableUDP))
 		fmt.Fprintf(&b, "RATE_LIMIT_KBPS=%d\n", r.RateLimitKBps)
+		if pp := ruleProxyProtocol(r); pp > 0 {
+			fmt.Fprintf(&b, "PROXY_PROTOCOL=%d\n", pp)
+		}
 		for _, k := range advancedOrder {
 			if v, ok := r.Advanced[k]; ok {
 				fmt.Fprintf(&b, "%s=%d\n", k, v)
@@ -92,6 +113,14 @@ func relaysMirror(rules []*Rule) string {
 		}
 	}
 	return b.String()
+}
+
+// ruleProxyProtocol 返回实际生效的 PROXY protocol 版本：仅 TCP 转发发送，UDP 不发头。
+func ruleProxyProtocol(r *Rule) int {
+	if !r.EnableTCP || r.ProxyProtocol < 1 || r.ProxyProtocol > 2 {
+		return 0
+	}
+	return r.ProxyProtocol
 }
 
 func b2i(b bool) int {

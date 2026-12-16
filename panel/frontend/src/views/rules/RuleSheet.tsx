@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { NodeSelect } from "@/components/node-select";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
 export type SheetMode = "create" | "edit" | "duplicate";
 
@@ -17,12 +18,19 @@ interface RuleForm {
   remote_host: string; remote_tcp_port: string; remote_udp_port: string;
   enable_tcp: boolean; enable_udp: boolean; node_id: string;
   rate_limit_kbps: string; traffic_quota_gb: string; advanced: Record<string, string>;
+  proxy_protocol: string;
 }
 
 const emptyForm: RuleForm = {
   tag: "", remark: "", listen_ip: "0.0.0.0", listen_port: "", remote_host: "",
   remote_tcp_port: "", remote_udp_port: "", enable_tcp: true, enable_udp: true,
-  node_id: "0", rate_limit_kbps: "", traffic_quota_gb: "", advanced: {},
+  node_id: "0", rate_limit_kbps: "", traffic_quota_gb: "", advanced: {}, proxy_protocol: "0",
+};
+
+// 节点上报的 tcp_pool --version 带特性列表；没有特性列表（未上报）时不判定
+const nodeLacksProxyProtocol = (n?: NodeInfo) => {
+  const v = n?.report?.tcp_pool || "";
+  return v.includes("features:") && !v.includes("proxy_protocol");
 };
 
 function fromRule(r: Rule): RuleForm {
@@ -34,6 +42,7 @@ function fromRule(r: Rule): RuleForm {
     rate_limit_kbps: r.rate_limit_kbps ? String(r.rate_limit_kbps) : "",
     traffic_quota_gb: bytesToGBText(r.traffic_quota_bytes),
     advanced: Object.fromEntries(Object.entries(r.advanced || {}).map(([k, v]) => [k, String(v)])),
+    proxy_protocol: String(r.proxy_protocol || 0),
   };
 }
 
@@ -113,6 +122,9 @@ export function RuleSheet({ open, mode, rule, nodes, onClose, onSaved }: {
     if (f.rate_limit_kbps && !/^\d+$/.test(f.rate_limit_kbps)) e.rate_limit_kbps = "请输入非负整数";
     if (f.traffic_quota_gb && !(Number(f.traffic_quota_gb) >= 0)) e.traffic_quota_gb = "请输入非负数";
     if (nodes.some((n) => String(n.id) === f.node_id && n.deleting)) e.node_id = "该节点正在清理，请选择其他节点";
+    if (f.proxy_protocol !== "0" && f.enable_tcp && nodeLacksProxyProtocol(nodes.find((n) => String(n.id) === f.node_id))) {
+      e.proxy_protocol = "该节点的 tcp_pool 内核不支持 PROXY protocol，请先升级节点";
+    }
     const badAdv = Object.entries(f.advanced).find(([, v]) => v !== "" && !/^\d+$/.test(v));
     if (badAdv) e.advanced = `${badAdv[0]} 需为非负整数`;
     return e;
@@ -135,6 +147,7 @@ export function RuleSheet({ open, mode, rule, nodes, onClose, onSaved }: {
       node_id: Number(f.node_id) || 0,
       rate_limit_kbps: Number(f.rate_limit_kbps) || 0,
       traffic_quota_bytes: quotaBytes,
+      proxy_protocol: f.enable_tcp ? Number(f.proxy_protocol) || 0 : 0,
       advanced: Object.fromEntries(Object.entries(f.advanced).filter(([, v]) => v !== "").map(([k, v]) => [k, parseInt(v, 10)])),
     };
     setSaving(true);
@@ -198,6 +211,32 @@ export function RuleSheet({ open, mode, rule, nodes, onClose, onSaved }: {
                   <Input id="r-uport" className="font-mono" inputMode="numeric" disabled={!f.enable_udp} value={f.remote_udp_port} placeholder={!f.enable_udp ? "未启用" : f.enable_tcp ? "同 TCP" : "53"} aria-invalid={!!err("remote_udp_port")} onChange={(e) => set("remote_udp_port", e.target.value)} />
                 </Field>
               </div>
+              <Field
+                label="PROXY protocol（传递用户真实 IP）"
+                htmlFor="r-proxy"
+                error={err("proxy_protocol")}
+                hint={
+                  !f.enable_tcp ? "仅适用于 TCP 转发，UDP 不发送 PROXY 头" : (
+                    <span className="block space-y-1">
+                      <span className="block">在每条 TCP 连接开头写入 PROXY 头，落地机（如 v2node / Xray 入站开启 acceptProxyProtocol）据此看到用户真实 IP，而不是中转机 IP。UDP 不发送。</span>
+                      {f.proxy_protocol !== "0" && (
+                        <span className="block text-warning">
+                          落地端开启 acceptProxyProtocol 后，不带 PROXY 头的直连会被拒绝：同一个落地入站要么全部经中转、要么都不开启。落地端未开启时请勿启用，否则连接会失败。开启后预连接最长保留 8 秒（落地端读头超时约 10 秒）。
+                        </span>
+                      )}
+                    </span>
+                  )
+                }
+              >
+                <Select value={f.enable_tcp ? f.proxy_protocol : "0"} onValueChange={(v) => set("proxy_protocol", v)} disabled={!f.enable_tcp}>
+                  <SelectTrigger id="r-proxy" aria-invalid={!!err("proxy_protocol")}><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="0">关闭（默认）</SelectItem>
+                    <SelectItem value="1">v1（文本格式）</SelectItem>
+                    <SelectItem value="2">v2（二进制格式，推荐）</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
             </Section>
 
             <Section title="限制" description="0 或留空表示不限">

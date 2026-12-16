@@ -16,7 +16,7 @@ jobs:
       - name: Build relay
         run: gcc -O2 -pthread -Wall -Wextra -Wshadow -Wformat=2 -o /tmp/tcp_pool tcp_pool.c
       - name: Version feature probe
-        run: /tmp/tcp_pool --version | grep -q "enable_tcp" && /tmp/tcp_pool --version | grep -q "udp_rate_limit"
+        run: /tmp/tcp_pool --version | grep -q "enable_tcp" && /tmp/tcp_pool --version | grep -q "udp_rate_limit" && /tmp/tcp_pool --version | grep -q "proxy_protocol"
       - name: Fault injection with sanitizers
         run: |
           python3 tests/test_forwarding.py
@@ -48,6 +48,15 @@ jobs:
           ENABLE_TCP=0
           ENABLE_UDP=1
           RATE_LIMIT_KBPS=64
+
+          [PP]
+          LOCAL_IP=0.0.0.0
+          LOCAL_PORT=30002
+          REMOTE_IP=5.6.7.8
+          REMOTE_TCP_PORT=443
+          ENABLE_TCP=1
+          ENABLE_UDP=0
+          PROXY_PROTOCOL=2
           CONF
           sed -i 's|SRC="/etc/tcp_pool/relays.conf"|SRC="/tmp/tp/relays.conf"|; s|DST="/etc/tcp_pool"|DST="/tmp/tp"|' /tmp/tcp-pool-parse
           bash /tmp/tcp-pool-parse
@@ -57,6 +66,8 @@ jobs:
           grep -q '^ENABLE_TCP=0$' /tmp/tp/V6UDP.conf
           grep -q '^RATE_LIMIT_KBPS=64$' /tmp/tp/V6UDP.conf
           grep -q '^STATS_FILE=/run/tcp-pool/V6UDP.stats.json$' /tmp/tp/V6UDP.conf
+          grep -q '^PROXY_PROTOCOL=2$' /tmp/tp/PP.conf
+          ! grep -q '^PROXY_PROTOCOL=' /tmp/tp/HK.conf
           echo "parser regression passed"
 
   panel:

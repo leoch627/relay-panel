@@ -189,6 +189,7 @@ type ruleDTO struct {
 	NodeID            int64          `json:"node_id"`
 	RateLimitKBps     int            `json:"rate_limit_kbps"`     //实例限速 KB/s，0不限
 	TrafficQuotaBytes int64          `json:"traffic_quota_bytes"` //流量配额字节，0不限
+	ProxyProtocol     int            `json:"proxy_protocol"`      //PROXY protocol：0关闭 1=v1 2=v2
 }
 
 // validateRule 校验失败时直接写出错误响应并返回 nil。
@@ -229,11 +230,22 @@ func (a *API) checkRule(req *ruleDTO, existingTag string) (*Rule, int, string) {
 	if req.EnableUDP && !validPort(req.RemoteUDPPort) {
 		return nil, 400, "远端 UDP 端口需在 1-65535"
 	}
+	if req.ProxyProtocol < 0 || req.ProxyProtocol > 2 {
+		return nil, 400, "PROXY protocol 只能是 0（关闭）、1（v1）或 2（v2）"
+	}
+	if req.ProxyProtocol > 0 && !req.EnableTCP {
+		return nil, 400, "PROXY protocol 仅适用于 TCP 转发，请先启用 TCP"
+	}
 	if req.NodeID != 0 {
 		n := a.store.GetNode(req.NodeID)
 		if n == nil || n.Deleting {
 			return nil, 400, "所选节点不存在或正在清理"
 		}
+		if req.ProxyProtocol > 0 && !nodeKernelSupportsProxyProtocol(n) {
+			return nil, 400, "该节点的 tcp_pool 内核不支持 PROXY protocol，请先升级节点"
+		}
+	} else if req.ProxyProtocol > 0 && a.sd != nil && !a.sd.KernelSupportsProxyProtocol() {
+		return nil, 400, "本机 tcp_pool 内核不支持 PROXY protocol，请重新执行安装脚本更新内核"
 	}
 	if a.store.PortInUse(&Rule{NodeID: req.NodeID, ListenIP: req.ListenIP, ListenPort: req.ListenPort, EnableTCP: req.EnableTCP, EnableUDP: req.EnableUDP}, existingTag) {
 		return nil, 409, fmt.Sprintf("该节点上监听 %s:%d 已被其他规则占用", req.ListenIP, req.ListenPort)
@@ -261,7 +273,23 @@ func (a *API) checkRule(req *ruleDTO, existingTag string) (*Rule, int, string) {
 		NodeID:            req.NodeID,
 		RateLimitKBps:     req.RateLimitKBps,
 		TrafficQuotaBytes: req.TrafficQuotaBytes,
+		ProxyProtocol:     req.ProxyProtocol,
 	}, 200, ""
+}
+
+// nodeKernelSupportsProxyProtocol 按节点最近一次上报的 tcp_pool --version 判断内核能否发送
+// PROXY 头。旧内核会忽略 PROXY_PROTOCOL 直接转发，落地端开启 acceptProxyProtocol 后连接全部失败，
+// 所以只拒绝明确不支持的内核；尚未上报（新节点）时放行，节点自解压内嵌内核后即支持。
+func nodeKernelSupportsProxyProtocol(n *Node) bool {
+	rep := ParseNodeReport(n)
+	if rep == nil {
+		return true
+	}
+	v := rep.TCPoolVersion
+	if !strings.Contains(v, "features:") {
+		return true
+	}
+	return strings.Contains(v, kernelFeatureProxyProtocol)
 }
 
 func (a *API) handleRulesList(w http.ResponseWriter, r *http.Request) {

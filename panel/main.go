@@ -75,6 +75,10 @@ func importRelays(path string) []*Rule {
 			if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 10000000 {
 				cur.RateLimitKBps = n
 			}
+		case "PROXY_PROTOCOL":
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 2 {
+				cur.ProxyProtocol = n
+			}
 		default:
 			if _, ok := advancedSpec[k]; ok {
 				if n, err := strconv.Atoi(v); err == nil {
