@@ -26,6 +26,7 @@ func testAPI(t *testing.T) (*API, *http.ServeMux, string) {
 	paths := DefaultPaths()
 	paths.ConfDir = filepath.Join(d, "conf")
 	paths.RelaysConf = filepath.Join(d, "conf", "relays.conf")
+	paths.RelayParser = filepath.Join(d, "tcp-pool-parse")
 	log := filepath.Join(d, "commands.log")
 	if err := os.WriteFile(filepath.Join(d, "systemctl"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_COMMAND_LOG\"\n"), 0700); err != nil {
 		t.Fatal(err)

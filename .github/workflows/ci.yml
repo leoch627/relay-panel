@@ -22,6 +22,7 @@ jobs:
           python3 tests/test_forwarding.py
           python3 tests/test_udp.py
           python3 tests/test_panel_install.py
+          python3 tests/test_relay_cli.py
       - name: Real TCP backpressure and half-close tests
         run: python3 tests/test_linux.py
       - name: relays.conf parser regression (incl. ENABLE_TCP/UDP)

@@ -22,6 +22,7 @@ PANEL_TLS="${PANEL_TLS:-1}"
 PANEL_TLS_FP="${PANEL_TLS_FP:-}"
 PANEL_BIN=/usr/local/bin/relay-panel
 TCPPool_BIN=/root/tcp_pool
+RELAY_PARSER=/usr/local/bin/tcp-pool-parse
 STATE_DIR=/etc/relay-panel
 CONF_DIR=/etc/tcp_pool
 TUNE_SYSCTL=/etc/sysctl.d/99-custom-network-tuning.conf
@@ -102,9 +103,12 @@ if [ "$PANEL_SLAVE" != "1" ]; then
 fi
 
 # ---------- 安装底层 tcp_pool ----------
-# 面板需要 PROXY protocol 特性（同时包含 UDP 双向限速），安装时以 --version 输出确认
+# 面板需要 UDP 双向限速与 PROXY protocol 特性，安装时以 --version 输出确认；
+# 已装、新编译和预编译回退的内核都必须同时具备，否则重装后 PROXY 规则仍会被拒绝。
 tcp_pool_has_features() {
-    "$1" --version 2>/dev/null | grep -q "proxy_protocol"
+    local out
+    out="$("$1" --version 2>/dev/null || true)"
+    grep -q "udp_rate_limit" <<< "$out" && grep -q "proxy_protocol" <<< "$out"
 }
 
 install_binary_atomic() {
@@ -167,6 +171,23 @@ install_tcp_pool() {
         return 0
     fi
     echo "错误：tcp_pool 安装失败（编译失败且无可用预编译包）" >&2
+    return 1
+}
+
+# 刷新已安装的原版 relay CLI 解析器：面板写入的 relays.conf 镜像可能含新配置项（如 PROXY_PROTOCOL），
+# 旧解析器会先删除实例配置再因未知键中止。仅在已安装 CLI 时更新，解析器取自同一份源码的 install.sh。
+refresh_relay_parser() {
+    local src="$SRC_DIR/install.sh" tmp
+    [ -f "$RELAY_PARSER" ] && [ -f "$src" ] || return 0
+    tmp="$(mktemp "${RELAY_PARSER}.install.XXXXXX")" || return 1
+    if sed -n "/^cat > \/usr\/local\/bin\/tcp-pool-parse <<'EOF'\$/,/^EOF\$/p" "$src" | sed '1d;$d' > "$tmp" &&
+       grep -q 'PROXY_PROTOCOL' "$tmp" && bash -n "$tmp" &&
+       chmod 755 "$tmp" && mv -f "$tmp" "$RELAY_PARSER"; then
+        echo "已刷新 relay CLI 配置解析器"
+        return 0
+    fi
+    rm -f "$tmp"
+    echo "警告：无法刷新 relay CLI 配置解析器 $RELAY_PARSER" >&2
     return 1
 }
 
@@ -235,6 +256,7 @@ if [ "$PANEL_SLAVE" = "1" ]; then
         fi
 
         install_panel_bin
+        refresh_relay_parser || true   # 失败时面板会在镜像中省略旧解析器不认识的键
     fi
 else
     # ---------- 主控 ----------
@@ -245,6 +267,7 @@ else
     fi
 
     install_panel_bin
+    refresh_relay_parser || true   # 失败时面板会在镜像中省略旧解析器不认识的键
 fi
 
 # ---------- 配置目录 ----------

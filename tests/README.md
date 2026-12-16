@@ -44,3 +44,10 @@ go test -C panel -race ./...
 ```bash
 python3 tests/test_panel_install.py
 ```
+
+独立 relay CLI 回归测试提取 `install.sh` 内嵌的 `tcp-pool-parse` 与 `relay` 脚本，在临时目录验证：
+解析器先校验全部分节再替换实例配置（后面分节出错时保留原有配置），以及 `relay modify` 只改无关字段时保留 `PROXY_PROTOCOL`：
+
+```bash
+python3 tests/test_relay_cli.py
+```

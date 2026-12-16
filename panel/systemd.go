@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -15,10 +16,11 @@ type SystemdManager struct {
 	confDir    string
 	relaysConf string
 	bin        string
+	parser     string
 }
 
 func NewSystemdManager(run *Runner, p Paths) *SystemdManager {
-	return &SystemdManager{run: run, confDir: p.ConfDir, relaysConf: p.RelaysConf, bin: p.TCPPoolBin}
+	return &SystemdManager{run: run, confDir: p.ConfDir, relaysConf: p.RelaysConf, bin: p.TCPPoolBin, parser: p.RelayParser}
 }
 
 // KernelSupportsProxyProtocol 检查本机 tcp_pool 能否发送 PROXY 头。主控在线升级不会更新本机内核，
@@ -89,8 +91,28 @@ func (m *SystemdManager) EnvFileContent(r *Rule) string {
 	return b.String()
 }
 
+// mirrorProxyProtocol 判断 relays.conf 镜像能否写入 PROXY_PROTOCOL。
+// 旧版 tcp-pool-parse 先删除全部实例配置再解析，遇到未知键会中途退出，导致后续规则丢失配置；
+// 因此本机装有不认识该键的旧解析器时不写入（重新执行 panel_install.sh 会刷新解析器）。
+// 未安装解析器或无法读取时视为没有旧 CLI 风险。
+func (m *SystemdManager) mirrorProxyProtocol() bool {
+	if m.parser == "" {
+		return true
+	}
+	data, err := os.ReadFile(m.parser)
+	if err != nil {
+		return true
+	}
+	return strings.Contains(string(data), "PROXY_PROTOCOL")
+}
+
+func (m *SystemdManager) mirror(rules []*Rule) []byte {
+	return []byte(relaysMirror(rules, m.mirrorProxyProtocol()))
+}
+
 // relaysMirror 生成与原版 tcp-pool-parse 兼容的 relays.conf 内容。
-func relaysMirror(rules []*Rule) string {
+// withProxy 为 false 时省略 PROXY_PROTOCOL，兼容不认识该键的旧解析器。
+func relaysMirror(rules []*Rule, withProxy bool) string {
 	var b strings.Builder
 	b.WriteString("# 由 relay-panel 自动维护；手动修改会被面板覆盖。请使用面板或 relay 命令管理。\n")
 	for _, r := range rules {
@@ -103,7 +125,7 @@ func relaysMirror(rules []*Rule) string {
 		fmt.Fprintf(&b, "ENABLE_TCP=%d\n", b2i(r.EnableTCP))
 		fmt.Fprintf(&b, "ENABLE_UDP=%d\n", b2i(r.EnableUDP))
 		fmt.Fprintf(&b, "RATE_LIMIT_KBPS=%d\n", r.RateLimitKBps)
-		if pp := ruleProxyProtocol(r); pp > 0 {
+		if pp := ruleProxyProtocol(r); pp > 0 && withProxy {
 			fmt.Fprintf(&b, "PROXY_PROTOCOL=%d\n", pp)
 		}
 		for _, k := range advancedOrder {
@@ -150,7 +172,7 @@ func (m *SystemdManager) WriteRuleFiles(rules []*Rule, changed *Rule) error {
 	if err := writeFileAtomic(m.confDir+"/"+changed.Tag+".conf", []byte(m.EnvFileContent(changed)), 0o600); err != nil {
 		return err
 	}
-	return writeFileAtomic(m.relaysConf, []byte(relaysMirror(localRules(rules))), 0o644)
+	return writeFileAtomic(m.relaysConf, m.mirror(localRules(rules)), 0o644)
 }
 
 // SyncAll 全量重写所有本机 env 文件与镜像（面板启动/规则删除后调用）。
@@ -165,7 +187,7 @@ func (m *SystemdManager) SyncAll(rules []*Rule) error {
 			return err
 		}
 	}
-	return writeFileAtomic(m.relaysConf, []byte(relaysMirror(rules)), 0o644)
+	return writeFileAtomic(m.relaysConf, m.mirror(rules), 0o644)
 }
 
 // RemoveRuleFiles 删除规则后清理本机 env 文件并刷新镜像。
@@ -174,7 +196,7 @@ func (m *SystemdManager) RemoveRuleFiles(rules []*Rule, tag string) error {
 		return nil
 	}
 	_ = rmFile(m.confDir + "/" + tag + ".conf")
-	return writeFileAtomic(m.relaysConf, []byte(relaysMirror(localRules(rules))), 0o644)
+	return writeFileAtomic(m.relaysConf, m.mirror(localRules(rules)), 0o644)
 }
 
 func (m *SystemdManager) unit(tag string) string { return "tcp-pool@" + tag + ".service" }

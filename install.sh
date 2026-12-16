@@ -261,7 +261,10 @@ DST="/etc/tcp_pool"
 
 mkdir -p "$DST"
 
-find "$DST" -maxdepth 1 -type f -name '*.conf' ! -name 'relays.conf' -delete
+# 先把全部分节校验并写入临时目录，全部通过后才替换实例配置；
+# 任一分节出错（包括将来新增的未知配置项）都保留原有实例配置不动。
+STAGE="$(mktemp -d "$DST/.parse.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
 
 current=""
 declare -A section_seen
@@ -394,7 +397,7 @@ validate_and_write_section() {
         exit 1
     fi
 
-    local outfile="$DST/$current.conf"
+    local outfile="$STAGE/$current.conf"
     : > "$outfile"
     chmod 600 "$outfile"
 
@@ -471,6 +474,17 @@ while IFS= read -r raw || [ -n "$raw" ]; do
 done < "$SRC"
 
 validate_and_write_section
+
+for staged in "$STAGE"/*.conf; do
+    [ -e "$staged" ] || continue
+    mv -f "$staged" "$DST/"
+done
+for old_conf in "$DST"/*.conf; do
+    [ -e "$old_conf" ] || continue
+    name="$(basename "$old_conf" .conf)"
+    [ "$name" = relays ] && continue
+    [ -n "${section_seen[$name]:-}" ] || rm -f "$old_conf"
+done
 
 echo "配置解析完成"
 EOF
@@ -590,6 +604,7 @@ valid_int_range() {
 }
 
 ADVANCED_KEYS=(
+    PROXY_PROTOCOL
     POOL_SIZE
     REFILL_BATCH
     CONNECT_TIMEOUT
@@ -606,6 +621,7 @@ ADVANCED_KEYS=(
 )
 
 ADVANCED_DEFAULTS=(
+    0
     24
     8
     5
@@ -622,6 +638,7 @@ ADVANCED_DEFAULTS=(
 )
 
 ADVANCED_RANGES=(
+    "0 2"
     "0 256"
     "1 256"
     "1 120"
@@ -638,6 +655,7 @@ ADVANCED_RANGES=(
 )
 
 ADVANCED_LABELS=(
+    "向落地机发送 PROXY 头传递用户真实 IP，0关闭，1=v1，2=v2（仅 TCP，落地机须开启接收）"
     "预连接池大小，0表示关闭预连接"
     "每轮补连接最大并发数"
     "出站 TCP 连接超时秒数"

@@ -17,6 +17,7 @@ type Paths struct {
 	ConfDir     string // 底层配置目录，默认 /etc/tcp_pool
 	RelaysConf  string // 底层主配置文件 relays.conf
 	TCPPoolBin  string // 底层 C 程序
+	RelayParser string // 原版 relay CLI 的 relays.conf 解析器
 	SysctlFile  string // 调优 sysctl 配置
 	ModulesLoad string // 开机加载模块目录
 }
@@ -27,6 +28,7 @@ func DefaultPaths() Paths {
 		ConfDir:     "/etc/tcp_pool",
 		RelaysConf:  "/etc/tcp_pool/relays.conf",
 		TCPPoolBin:  "/root/tcp_pool",
+		RelayParser: "/usr/local/bin/tcp-pool-parse",
 		SysctlFile:  "/etc/sysctl.d/99-custom-network-tuning.conf",
 		ModulesLoad: "/etc/modules-load.d",
 	}

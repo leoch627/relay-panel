@@ -32,7 +32,7 @@ func TestProxyProtocolDefaultsOffAndKeepsLegacyEnv(t *testing.T) {
 	if strings.Contains(env, "PROXY_PROTOCOL") {
 		t.Fatalf("disabled rule must not emit PROXY_PROTOCOL:\n%s", env)
 	}
-	if strings.Contains(relaysMirror([]*Rule{r}), "PROXY_PROTOCOL") {
+	if strings.Contains(relaysMirror([]*Rule{r}, true), "PROXY_PROTOCOL") {
 		t.Fatal("disabled rule must not change relays.conf mirror")
 	}
 }
@@ -43,7 +43,7 @@ func TestProxyProtocolEnvOnlyForTCP(t *testing.T) {
 	if env := m.EnvFileContent(r); !strings.Contains(env, "\nPROXY_PROTOCOL=2\n") {
 		t.Fatalf("missing PROXY_PROTOCOL=2:\n%s", env)
 	}
-	if mirror := relaysMirror([]*Rule{r}); !strings.Contains(mirror, "\nPROXY_PROTOCOL=2\n") {
+	if mirror := relaysMirror([]*Rule{r}, true); !strings.Contains(mirror, "\nPROXY_PROTOCOL=2\n") {
 		t.Fatalf("relays.conf mirror missing PROXY_PROTOCOL:\n%s", mirror)
 	}
 	r.ProxyProtocol = 1
@@ -196,5 +196,50 @@ func TestProxyProtocolRejectedOnOldLocalKernel(t *testing.T) {
 	writeKernel("enable_tcp, enable_udp, stats, rate_limit, udp_rate_limit, proxy_protocol")
 	if w := testCall(t, mux, "PUT", "/api/rules/local_pp", dto); w.Code != 200 {
 		t.Fatalf("new local kernel rejected: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// 旧版 relay CLI 的解析器会先删除实例配置再因未知键中止，镜像不能写入它不认识的 PROXY_PROTOCOL。
+func TestProxyProtocolMirrorSkipsKeyForOldParser(t *testing.T) {
+	d := t.TempDir()
+	paths := DefaultPaths()
+	paths.ConfDir = d
+	paths.RelaysConf = filepath.Join(d, "relays.conf")
+	paths.RelayParser = filepath.Join(d, "tcp-pool-parse")
+	m := NewSystemdManager(&Runner{}, paths)
+	r := &Rule{Tag: "pp", ListenIP: "0.0.0.0", ListenPort: 1, RemoteHost: "h", RemoteTCPPort: 2, RemoteUDPPort: 2, EnableTCP: true, ProxyProtocol: 2}
+	mirrorOf := func() string {
+		t.Helper()
+		if err := m.SyncAll([]*Rule{r}); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(paths.RelaysConf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err := os.ReadFile(filepath.Join(d, "pp.conf"))
+		if err != nil || !strings.Contains(string(env), "\nPROXY_PROTOCOL=2\n") {
+			t.Fatalf("env must keep PROXY_PROTOCOL regardless of CLI: %q %v", env, err)
+		}
+		return string(data)
+	}
+
+	// 未安装 CLI：正常写入。
+	if !strings.Contains(mirrorOf(), "\nPROXY_PROTOCOL=2\n") {
+		t.Fatal("mirror without installed parser must contain PROXY_PROTOCOL")
+	}
+	// 旧解析器：白名单不含该键，省略。
+	if err := os.WriteFile(paths.RelayParser, []byte("#!/bin/bash\ncase \"$key\" in\n  LOCAL_IP|RATE_LIMIT_KBPS) ;;\nesac\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(mirrorOf(), "PROXY_PROTOCOL") {
+		t.Fatal("mirror must omit PROXY_PROTOCOL for an old parser")
+	}
+	// 新解析器：恢复写入。
+	if err := os.WriteFile(paths.RelayParser, []byte("#!/bin/bash\ncase \"$key\" in\n  LOCAL_IP|PROXY_PROTOCOL) ;;\nesac\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(mirrorOf(), "\nPROXY_PROTOCOL=2\n") {
+		t.Fatal("mirror must contain PROXY_PROTOCOL for a current parser")
 	}
 }
