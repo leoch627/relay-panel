@@ -48,6 +48,7 @@ type Rule struct {
 	NodeID            int64          `json:"node_id"`
 	DesiredState      string         `json:"desired_state"`       // running | stopped
 	RateLimitKBps     int            `json:"rate_limit_kbps"`     //实例限速 KB/s，0不限
+	ProxyProtocol     int            `json:"proxy_protocol"`      //PROXY protocol：0关闭 1=v1 2=v2，仅 TCP；老数据缺省为关闭
 	TrafficQuotaBytes int64          `json:"traffic_quota_bytes"` //流量配额字节，0不限
 	OverQuota         bool           `json:"over_quota"`          //已超配额被自动停机
 	QuotaReset        int64          `json:"quota_reset"`         //显式启动时重置配额停机状态

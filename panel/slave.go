@@ -96,6 +96,10 @@ func NewSlave(masterURL, nodeKey string, run *Runner, p Paths, tlsCfg *tls.Confi
 	return s
 }
 
+// kernelFeatureProxyProtocol 是 tcp_pool --version 中表示支持 PROXY protocol 的特性标记，
+// 同时意味着支持此前所有特性（udp_rate_limit 等）。
+const kernelFeatureProxyProtocol = "proxy_protocol"
+
 // EnsureEmbeddedTCPPool 单文件客户端自解压：内嵌 musl 静态 tcp_pool 覆盖安装
 // （缺失、无法运行或版本缺少新特性时）。非内嵌构建为空操作。
 func (s *Slave) EnsureEmbeddedTCPPool() error {
@@ -104,7 +108,7 @@ func (s *Slave) EnsureEmbeddedTCPPool() error {
 	}
 	needWrite := true
 	if out, _, err := s.run.Run(s.binPath, "--version"); err == nil {
-		if strings.Contains(out, "udp_rate_limit") {
+		if strings.Contains(out, kernelFeatureProxyProtocol) {
 			needWrite = false //已有可用版本
 		}
 	}
@@ -115,7 +119,7 @@ func (s *Slave) EnsureEmbeddedTCPPool() error {
 	if err := writeFileAtomic(s.binPath, embeddedTCPPool, 0o755); err != nil {
 		return fmt.Errorf("写入 %s 失败: %w", s.binPath, err)
 	}
-	if out, _, err := s.run.Run(s.binPath, "--version"); err != nil || !strings.Contains(out, "udp_rate_limit") {
+	if out, _, err := s.run.Run(s.binPath, "--version"); err != nil || !strings.Contains(out, kernelFeatureProxyProtocol) {
 		return fmt.Errorf("内嵌 tcp_pool 无法在本机运行（%v）", err)
 	}
 	return nil

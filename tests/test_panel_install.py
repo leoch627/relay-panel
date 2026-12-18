@@ -19,6 +19,7 @@ HELPERS = "\n".join(
         "snapshot_running_tcp_pool_units",
         "restart_updated_tcp_pool_units",
         "install_tcp_pool",
+        "refresh_relay_parser",
     )
 )
 
@@ -28,6 +29,7 @@ PANEL_SLAVE=0
 TCPPOOL_UPDATED=0
 TCPPOOL_ACTIVE_UNITS=()
 TCPPool_BIN="$TEST_DIR/tcp_pool"
+RELAY_PARSER="$TEST_DIR/tcp-pool-parse"
 SRC_DIR="$TEST_DIR/source"
 ARCH=amd64
 mkdir -p "$SRC_DIR/dist"
@@ -141,7 +143,7 @@ leftovers=("$TCPPool_BIN".install.*)
         self.run_helpers(r'''
 printf old > "$TCPPool_BIN"
 ln "$TCPPool_BIN" "$TEST_DIR/previous-inode"
-printf '#!/bin/sh\necho udp_rate_limit\n' > "$SRC_DIR/dist/tcp_pool-linux-amd64"
+printf '#!/bin/sh\necho "tcp_pool v (features: udp_rate_limit, proxy_protocol)"\n' > "$SRC_DIR/dist/tcp_pool-linux-amd64"
 chmod +x "$SRC_DIR/dist/tcp_pool-linux-amd64"
 gcc() { return 1; }
 install_tcp_pool
@@ -154,11 +156,69 @@ tcp_pool_has_features "$TCPPool_BIN"
         self.run_helpers(r'''
 gcc() {
     while [ "$1" != -o ]; do shift; done
-    printf '#!/bin/sh\necho udp_rate_limit\n' > "$2"
+    printf '#!/bin/sh\necho "tcp_pool v (features: udp_rate_limit, proxy_protocol)"\n' > "$2"
 }
 install_tcp_pool
 [ "$TCPPOOL_UPDATED" = 1 ]
 tcp_pool_has_features "$TCPPool_BIN"
+''')
+
+    def test_feature_check_requires_proxy_protocol(self):
+        # 只有 UDP 限速、没有 PROXY 的旧内核不能被视为新版，否则重装会保留它。
+        self.run_helpers(r'''
+fake() { printf '#!/bin/sh\necho "tcp_pool v (features: %s)"\n' "$2" > "$1"; chmod +x "$1"; }
+fake "$TEST_DIR/old" "enable_tcp, udp_rate_limit"
+fake "$TEST_DIR/new" "udp_rate_limit, proxy_protocol"
+! tcp_pool_has_features "$TEST_DIR/old"
+tcp_pool_has_features "$TEST_DIR/new"
+! tcp_pool_has_features "$TEST_DIR/missing"
+''')
+
+    def test_compiled_and_prebuilt_without_proxy_protocol_are_rejected(self):
+        self.run_helpers(r'''
+printf old > "$TCPPool_BIN"
+gcc() {
+    while [ "$1" != -o ]; do shift; done
+    printf '#!/bin/sh\necho "tcp_pool v (features: udp_rate_limit)"\n' > "$2"
+}
+printf '#!/bin/sh\necho "tcp_pool v (features: udp_rate_limit)"\n' > "$SRC_DIR/dist/tcp_pool-linux-amd64"
+chmod +x "$SRC_DIR/dist/tcp_pool-linux-amd64"
+set +e
+(set -e; install_tcp_pool)
+status=$?
+set -e
+[ "$status" != 0 ]
+[ "$(cat "$TCPPool_BIN")" = old ]
+[ "$TCPPOOL_UPDATED" = 0 ]
+# 编译产物缺特性时回退到具备特性的预编译包。
+printf '#!/bin/sh\necho "tcp_pool v (features: udp_rate_limit, proxy_protocol)"\n' > "$SRC_DIR/dist/tcp_pool-linux-amd64"
+install_tcp_pool
+tcp_pool_has_features "$TCPPool_BIN"
+''')
+
+    def test_refresh_relay_parser_updates_installed_cli_only(self):
+        self.run_helpers(rf'''
+cp "{INSTALLER.parent / 'install.sh'}" "$SRC_DIR/install.sh"
+# 未安装原版 CLI 时不创建解析器。
+refresh_relay_parser
+[ ! -e "$RELAY_PARSER" ]
+printf '#!/bin/bash\nold parser\n' > "$RELAY_PARSER"
+ln "$RELAY_PARSER" "$TEST_DIR/previous-inode"
+refresh_relay_parser
+grep -q 'PROXY_PROTOCOL' "$RELAY_PARSER"
+grep -q 'STAGE=' "$RELAY_PARSER"
+head -1 "$RELAY_PARSER" | grep -qx '#!/bin/bash'
+! grep -qx 'EOF' "$RELAY_PARSER"
+[ -x "$RELAY_PARSER" ]
+grep -q 'old parser' "$TEST_DIR/previous-inode"
+# 源码里提取不到解析器时保留原文件。
+printf 'nothing\n' > "$SRC_DIR/install.sh"
+cp "$RELAY_PARSER" "$TEST_DIR/before"
+! refresh_relay_parser
+cmp "$RELAY_PARSER" "$TEST_DIR/before"
+shopt -s nullglob
+leftovers=("$RELAY_PARSER".install.*)
+[ "${{#leftovers[@]}}" = 0 ]
 ''')
 
 

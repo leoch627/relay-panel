@@ -8,6 +8,8 @@ export interface Rule {
   remote_tcp_port: number; remote_udp_port: number; enable_tcp: boolean; enable_udp: boolean;
   advanced?: Record<string, number>; remark: string; node_id: number; desired_state: string;
   rate_limit_kbps: number; traffic_quota_bytes: number; over_quota: boolean;
+  /** PROXY protocol：0 关闭，1 = v1，2 = v2；仅 TCP 生效（旧数据可能缺省） */
+  proxy_protocol?: number;
   status: UnitStatus; stats: RuleStats; probe?: ProbeResult | null; owner: string; node_name: string; my_rule: boolean;
 }
 export interface NodeInfo {

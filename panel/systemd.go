@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -14,10 +15,25 @@ type SystemdManager struct {
 	run        *Runner
 	confDir    string
 	relaysConf string
+	bin        string
+	parser     string
 }
 
 func NewSystemdManager(run *Runner, p Paths) *SystemdManager {
-	return &SystemdManager{run: run, confDir: p.ConfDir, relaysConf: p.RelaysConf}
+	return &SystemdManager{run: run, confDir: p.ConfDir, relaysConf: p.RelaysConf, bin: p.TCPPoolBin, parser: p.RelayParser}
+}
+
+// KernelSupportsProxyProtocol 检查本机 tcp_pool 能否发送 PROXY 头。主控在线升级不会更新本机内核，
+// 旧内核会忽略 PROXY_PROTOCOL，所以只在 --version 明确列出特性且不含 proxy_protocol 时返回 false。
+func (m *SystemdManager) KernelSupportsProxyProtocol() bool {
+	if m.run == nil || m.run.DryRun || m.bin == "" {
+		return true
+	}
+	out, _, err := m.run.Run(m.bin, "--version")
+	if err != nil || !strings.Contains(out, "features:") {
+		return true
+	}
+	return strings.Contains(out, kernelFeatureProxyProtocol)
 }
 
 const serviceTemplate = `[Unit]
@@ -63,6 +79,10 @@ func (m *SystemdManager) EnvFileContent(r *Rule) string {
 	if r.RateLimitKBps > 0 {
 		fmt.Fprintf(&b, "RATE_LIMIT_KBPS=%d\n", r.RateLimitKBps)
 	}
+	//关闭时不写，老规则生成的配置与升级前逐字相同，实例无需因此重启
+	if pp := ruleProxyProtocol(r); pp > 0 {
+		fmt.Fprintf(&b, "PROXY_PROTOCOL=%d\n", pp)
+	}
 	for _, k := range advancedOrder {
 		if v, ok := r.Advanced[k]; ok {
 			fmt.Fprintf(&b, "%s=%d\n", k, v)
@@ -71,8 +91,28 @@ func (m *SystemdManager) EnvFileContent(r *Rule) string {
 	return b.String()
 }
 
+// mirrorProxyProtocol 判断 relays.conf 镜像能否写入 PROXY_PROTOCOL。
+// 旧版 tcp-pool-parse 先删除全部实例配置再解析，遇到未知键会中途退出，导致后续规则丢失配置；
+// 因此本机装有不认识该键的旧解析器时不写入（重新执行 panel_install.sh 会刷新解析器）。
+// 未安装解析器或无法读取时视为没有旧 CLI 风险。
+func (m *SystemdManager) mirrorProxyProtocol() bool {
+	if m.parser == "" {
+		return true
+	}
+	data, err := os.ReadFile(m.parser)
+	if err != nil {
+		return true
+	}
+	return strings.Contains(string(data), "PROXY_PROTOCOL")
+}
+
+func (m *SystemdManager) mirror(rules []*Rule) []byte {
+	return []byte(relaysMirror(rules, m.mirrorProxyProtocol()))
+}
+
 // relaysMirror 生成与原版 tcp-pool-parse 兼容的 relays.conf 内容。
-func relaysMirror(rules []*Rule) string {
+// withProxy 为 false 时省略 PROXY_PROTOCOL，兼容不认识该键的旧解析器。
+func relaysMirror(rules []*Rule, withProxy bool) string {
 	var b strings.Builder
 	b.WriteString("# 由 relay-panel 自动维护；手动修改会被面板覆盖。请使用面板或 relay 命令管理。\n")
 	for _, r := range rules {
@@ -85,6 +125,9 @@ func relaysMirror(rules []*Rule) string {
 		fmt.Fprintf(&b, "ENABLE_TCP=%d\n", b2i(r.EnableTCP))
 		fmt.Fprintf(&b, "ENABLE_UDP=%d\n", b2i(r.EnableUDP))
 		fmt.Fprintf(&b, "RATE_LIMIT_KBPS=%d\n", r.RateLimitKBps)
+		if pp := ruleProxyProtocol(r); pp > 0 && withProxy {
+			fmt.Fprintf(&b, "PROXY_PROTOCOL=%d\n", pp)
+		}
 		for _, k := range advancedOrder {
 			if v, ok := r.Advanced[k]; ok {
 				fmt.Fprintf(&b, "%s=%d\n", k, v)
@@ -92,6 +135,14 @@ func relaysMirror(rules []*Rule) string {
 		}
 	}
 	return b.String()
+}
+
+// ruleProxyProtocol 返回实际生效的 PROXY protocol 版本：仅 TCP 转发发送，UDP 不发头。
+func ruleProxyProtocol(r *Rule) int {
+	if !r.EnableTCP || r.ProxyProtocol < 1 || r.ProxyProtocol > 2 {
+		return 0
+	}
+	return r.ProxyProtocol
 }
 
 func b2i(b bool) int {
@@ -121,7 +172,7 @@ func (m *SystemdManager) WriteRuleFiles(rules []*Rule, changed *Rule) error {
 	if err := writeFileAtomic(m.confDir+"/"+changed.Tag+".conf", []byte(m.EnvFileContent(changed)), 0o600); err != nil {
 		return err
 	}
-	return writeFileAtomic(m.relaysConf, []byte(relaysMirror(localRules(rules))), 0o644)
+	return writeFileAtomic(m.relaysConf, m.mirror(localRules(rules)), 0o644)
 }
 
 // SyncAll 全量重写所有本机 env 文件与镜像（面板启动/规则删除后调用）。
@@ -136,7 +187,7 @@ func (m *SystemdManager) SyncAll(rules []*Rule) error {
 			return err
 		}
 	}
-	return writeFileAtomic(m.relaysConf, []byte(relaysMirror(rules)), 0o644)
+	return writeFileAtomic(m.relaysConf, m.mirror(rules), 0o644)
 }
 
 // RemoveRuleFiles 删除规则后清理本机 env 文件并刷新镜像。
@@ -145,7 +196,7 @@ func (m *SystemdManager) RemoveRuleFiles(rules []*Rule, tag string) error {
 		return nil
 	}
 	_ = rmFile(m.confDir + "/" + tag + ".conf")
-	return writeFileAtomic(m.relaysConf, []byte(relaysMirror(localRules(rules))), 0o644)
+	return writeFileAtomic(m.relaysConf, m.mirror(localRules(rules)), 0o644)
 }
 
 func (m *SystemdManager) unit(tag string) string { return "tcp-pool@" + tag + ".service" }

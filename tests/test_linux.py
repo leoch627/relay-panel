@@ -7,6 +7,7 @@ Uses loopback ephemeral ports. Does not restart or alter an installed service.
 import concurrent.futures
 import json
 import os
+import select
 from pathlib import Path
 import shlex
 import socket
@@ -394,6 +395,111 @@ def tcp_rate_limit(binary):
             remote.close()
             stop(process)
 
+PROXY_V2_SIG = b"\r\n\r\n\x00\r\nQUIT\n"
+
+
+def expected_proxy_header(version, client, local):
+    """client/local are (host, port) from the client's getsockname()/getpeername()."""
+    family = socket.AF_INET6 if ":" in client[0] else socket.AF_INET
+    if version == 1:
+        proto = "TCP6" if family == socket.AF_INET6 else "TCP4"
+        return f"PROXY {proto} {client[0]} {local[0]} {client[1]} {local[1]}\r\n".encode()
+    addrs = socket.inet_pton(family, client[0]) + socket.inet_pton(family, local[0])
+    ports = client[1].to_bytes(2, "big") + local[1].to_bytes(2, "big")
+    fam = b"\x21" if family == socket.AF_INET6 else b"\x11"
+    body = addrs + ports
+    return PROXY_V2_SIG + b"\x21" + fam + len(body).to_bytes(2, "big") + body
+
+
+def proxy_relay(binary, upstream, listen_ip, remote_ip, version, pool):
+    family = socket.AF_INET6 if ":" in listen_ip else socket.AF_INET
+    with socket.socket(family) as reservation:
+        reservation.bind((listen_ip, 0))
+        port = reservation.getsockname()[1]
+    env = os.environ.copy()
+    env.update(LOCAL_IP=listen_ip, LOCAL_PORT=str(port), REMOTE_IP=remote_ip,
+               REMOTE_TCP_PORT=str(upstream.getsockname()[1]), ENABLE_TCP="1", ENABLE_UDP="0",
+               POOL_SIZE=str(pool), REFILL_BATCH="1", LOG_ENABLE="0", STATS_INTERVAL="0",
+               PROXY_PROTOCOL=str(version))
+    process = subprocess.Popen([str(binary)], env=env, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, text=True)
+    return process, port
+
+
+def connect_retry(process, host, port):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            client = socket.create_connection((host, port), timeout=0.2)
+            client.settimeout(5)
+            return client
+        except ConnectionRefusedError:
+            if process.poll() is not None:
+                raise RuntimeError(process.stderr.read())
+            time.sleep(0.02)
+    raise TimeoutError("relay did not listen")
+
+
+def proxy_protocol(binary, version, pool, listen_ip="127.0.0.1", connect_ip="127.0.0.1"):
+    remote_ip = "::1" if ":" in connect_ip else "127.0.0.1"
+    family = socket.AF_INET6 if remote_ip == "::1" else socket.AF_INET
+    with socket.socket(family) as upstream:
+        upstream.bind((remote_ip, 0))
+        upstream.listen()
+        upstream.settimeout(5)
+        process, port = proxy_relay(binary, upstream, listen_ip, remote_ip, version, pool)
+        pooled = []
+        client = None
+        try:
+            if pool:
+                # Pre-connections must stay silent until a client is assigned.
+                pooled = [upstream.accept()[0] for _ in range(pool)]
+                time.sleep(0.3)
+                for conn in pooled:
+                    conn.setblocking(False)
+                    try:
+                        data = conn.recv(1, socket.MSG_PEEK)
+                        raise AssertionError(f"pre-connection sent bytes before assignment: {data!r}")
+                    except BlockingIOError:
+                        pass
+                    conn.setblocking(True)
+                    conn.settimeout(5)
+            client = connect_retry(process, connect_ip, port)
+            header = expected_proxy_header(version, client.getsockname()[:2], client.getpeername()[:2])
+            if pool:
+                ready, _, _ = select.select(pooled, [], [], 5)
+                assert len(ready) == 1, f"expected one assigned pre-connection, got {len(ready)}"
+                remote = ready[0]
+            else:
+                remote, _ = upstream.accept()
+                remote.settimeout(5)
+            # The header must arrive even if the client has not sent anything yet.
+            assert recv_exact(remote, len(header)) == header, "wrong PROXY header"
+            client.sendall(b"hello")
+            assert recv_exact(remote, 5) == b"hello"
+            remote.sendall(b"world")
+            assert recv_exact(client, 5) == b"world"
+            if not pool:
+                remote.close()
+            label = f"v{version} pool={pool} listen={listen_ip} client={connect_ip}"
+            print("PASS proxy_protocol", label, flush=True)
+        finally:
+            if client:
+                client.close()
+            for conn in pooled:
+                conn.close()
+            stop(process)
+
+
+def ipv6_loopback():
+    try:
+        with socket.socket(socket.AF_INET6) as sock:
+            sock.bind(("::1", 0))
+        return True
+    except OSError:
+        return False
+
+
 with tempfile.TemporaryDirectory(prefix="tcp-pool-linux-") as tmp:
     wrapper = Path(tmp) / "small_pipe.c"
     binary = Path(tmp) / "tcp_pool"
@@ -410,3 +516,12 @@ with tempfile.TemporaryDirectory(prefix="tcp-pool-linux-") as tmp:
     udp_forwarding(binary, mixed=True)
     udp_rate_limit(binary)
     udp_large_low_rate(binary)
+    for pp_version in (1, 2):
+        proxy_protocol(binary, pp_version, pool=0)
+        proxy_protocol(binary, pp_version, pool=2)
+        if ipv6_loopback():
+            proxy_protocol(binary, pp_version, pool=0, listen_ip="::1", connect_ip="::1")
+            # Dual-stack listener: an IPv4 client is reported as TCP4, not an IPv4-mapped address.
+            proxy_protocol(binary, pp_version, pool=2, listen_ip="::", connect_ip="127.0.0.1")
+        else:
+            print("SKIP proxy_protocol IPv6: no ::1", flush=True)

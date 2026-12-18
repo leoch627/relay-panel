@@ -29,6 +29,8 @@ python3 tests/test_linux.py /path/to/original/tcp_pool.c
 GitHub Actions 会构建程序并运行上述两组测试。测试源码修复时应自行编译，
 仓库 `dist/` 中的既有二进制不包含尚未重新构建的源码修改。
 
+`test_forwarding.py` 还单独编译 PROXY 头生成函数，核对 v1/v2、IPv4/IPv6 及 IPv4-mapped 地址的字节；`test_linux.py` 用真实进程验证直连与预连接池两种路径都先写 PROXY 头再转发数据，且预连接在分配前不写任何字节（无 `::1` 时跳过 IPv6 用例）。
+
 `test_udp.py` 在 macOS/Linux 上使用生产 UDP 处理代码和真实回环套接字，验证空数据报、大数据报、多客户端隔离、双向限速及统计；epoll 注册在此测试中被替代。`test_linux.py` 另外验证完整进程的 TCP-only、UDP-only、双协议和双向限速。
 
 后端回归测试使用临时状态目录及 systemctl 替身，不触碰已安装服务：
@@ -41,4 +43,11 @@ go test -C panel -race ./...
 
 ```bash
 python3 tests/test_panel_install.py
+```
+
+独立 relay CLI 回归测试提取 `install.sh` 内嵌的 `tcp-pool-parse` 与 `relay` 脚本，在临时目录验证：
+解析器先校验全部分节再替换实例配置（后面分节出错时保留原有配置），以及 `relay modify` 只改无关字段时保留 `PROXY_PROTOCOL`：
+
+```bash
+python3 tests/test_relay_cli.py
 ```

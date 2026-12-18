@@ -261,7 +261,10 @@ DST="/etc/tcp_pool"
 
 mkdir -p "$DST"
 
-find "$DST" -maxdepth 1 -type f -name '*.conf' ! -name 'relays.conf' -delete
+# 先把全部分节校验并写入临时目录，全部通过后才替换实例配置；
+# 任一分节出错（包括将来新增的未知配置项）都保留原有实例配置不动。
+STAGE="$(mktemp -d "$DST/.parse.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
 
 current=""
 declare -A section_seen
@@ -284,6 +287,7 @@ reset_kv() {
         [ENABLE_TCP]=""
         [ENABLE_UDP]=""
         [RATE_LIMIT_KBPS]=""
+        [PROXY_PROTOCOL]=""
         [POOL_SIZE]=""
         [REFILL_BATCH]=""
         [CONNECT_TIMEOUT]=""
@@ -360,6 +364,7 @@ validate_and_write_section() {
         [ENABLE_TCP]="0 1"
         [ENABLE_UDP]="0 1"
         [RATE_LIMIT_KBPS]="0 10000000"
+        [PROXY_PROTOCOL]="0 2"
         [POOL_SIZE]="0 256"
         [REFILL_BATCH]="1 256"
         [CONNECT_TIMEOUT]="1 120"
@@ -392,7 +397,7 @@ validate_and_write_section() {
         exit 1
     fi
 
-    local outfile="$DST/$current.conf"
+    local outfile="$STAGE/$current.conf"
     : > "$outfile"
     chmod 600 "$outfile"
 
@@ -405,7 +410,7 @@ validate_and_write_section() {
         printf 'ENABLE_TCP=%s\n' "${kv[ENABLE_TCP]:-1}"
         printf 'ENABLE_UDP=%s\n' "${kv[ENABLE_UDP]:-1}"
         printf 'STATS_FILE=/run/tcp-pool/%s.stats.json\n' "$current"
-        for opt in RATE_LIMIT_KBPS POOL_SIZE REFILL_BATCH CONNECT_TIMEOUT IDLE_TIMEOUT HALF_CLOSE_TIMEOUT PRECONNECT_TTL_MS SPLICE_CHUNK UDP_IDLE_TIMEOUT UDP_SOCKET_BUFFER LISTEN_BACKLOG LOG_ENABLE LOG_RATE_PER_SEC TCP_KEEPIDLE TCP_KEEPINTVL TCP_KEEPCNT TCP_USER_TIMEOUT_MS; do
+        for opt in RATE_LIMIT_KBPS PROXY_PROTOCOL POOL_SIZE REFILL_BATCH CONNECT_TIMEOUT IDLE_TIMEOUT HALF_CLOSE_TIMEOUT PRECONNECT_TTL_MS SPLICE_CHUNK UDP_IDLE_TIMEOUT UDP_SOCKET_BUFFER LISTEN_BACKLOG LOG_ENABLE LOG_RATE_PER_SEC TCP_KEEPIDLE TCP_KEEPINTVL TCP_KEEPCNT TCP_USER_TIMEOUT_MS; do
             [[ -z "${kv[$opt]}" ]] && continue
             printf '%s=%s\n' "$opt" "${kv[$opt]}"
         done
@@ -458,7 +463,7 @@ while IFS= read -r raw || [ -n "$raw" ]; do
     fi
 
     case "$key" in
-        LOCAL_IP|LOCAL_PORT|REMOTE_IP|REMOTE_TCP_PORT|REMOTE_UDP_PORT|ENABLE_TCP|ENABLE_UDP|RATE_LIMIT_KBPS|POOL_SIZE|REFILL_BATCH|CONNECT_TIMEOUT|IDLE_TIMEOUT|HALF_CLOSE_TIMEOUT|PRECONNECT_TTL_MS|SPLICE_CHUNK|UDP_IDLE_TIMEOUT|UDP_SOCKET_BUFFER|LISTEN_BACKLOG|LOG_ENABLE|LOG_RATE_PER_SEC|TCP_KEEPIDLE|TCP_KEEPINTVL|TCP_KEEPCNT|TCP_USER_TIMEOUT_MS)
+        LOCAL_IP|LOCAL_PORT|REMOTE_IP|REMOTE_TCP_PORT|REMOTE_UDP_PORT|ENABLE_TCP|ENABLE_UDP|RATE_LIMIT_KBPS|PROXY_PROTOCOL|POOL_SIZE|REFILL_BATCH|CONNECT_TIMEOUT|IDLE_TIMEOUT|HALF_CLOSE_TIMEOUT|PRECONNECT_TTL_MS|SPLICE_CHUNK|UDP_IDLE_TIMEOUT|UDP_SOCKET_BUFFER|LISTEN_BACKLOG|LOG_ENABLE|LOG_RATE_PER_SEC|TCP_KEEPIDLE|TCP_KEEPINTVL|TCP_KEEPCNT|TCP_USER_TIMEOUT_MS)
             kv["$key"]="$val"
             ;;
         *)
@@ -469,6 +474,17 @@ while IFS= read -r raw || [ -n "$raw" ]; do
 done < "$SRC"
 
 validate_and_write_section
+
+for staged in "$STAGE"/*.conf; do
+    [ -e "$staged" ] || continue
+    mv -f "$staged" "$DST/"
+done
+for old_conf in "$DST"/*.conf; do
+    [ -e "$old_conf" ] || continue
+    name="$(basename "$old_conf" .conf)"
+    [ "$name" = relays ] && continue
+    [ -n "${section_seen[$name]:-}" ] || rm -f "$old_conf"
+done
 
 echo "配置解析完成"
 EOF
@@ -588,6 +604,7 @@ valid_int_range() {
 }
 
 ADVANCED_KEYS=(
+    PROXY_PROTOCOL
     POOL_SIZE
     REFILL_BATCH
     CONNECT_TIMEOUT
@@ -604,6 +621,7 @@ ADVANCED_KEYS=(
 )
 
 ADVANCED_DEFAULTS=(
+    0
     24
     8
     5
@@ -620,6 +638,7 @@ ADVANCED_DEFAULTS=(
 )
 
 ADVANCED_RANGES=(
+    "0 2"
     "0 256"
     "1 256"
     "1 120"
@@ -636,6 +655,7 @@ ADVANCED_RANGES=(
 )
 
 ADVANCED_LABELS=(
+    "向落地机发送 PROXY 头传递用户真实 IP，0关闭，1=v1，2=v2（仅 TCP，落地机须开启接收）"
     "预连接池大小，0表示关闭预连接"
     "每轮补连接最大并发数"
     "出站 TCP 连接超时秒数"

@@ -89,6 +89,9 @@ function RouteCell({ rule, node }: { rule: Rule; node?: NodeInfo }) {
           <div key={d.key} className="flex items-center gap-1.5">
             <span className="max-w-[14rem] truncate">{d.host}:{d.port}</span>
             {d.protocols.map((p) => <Badge key={p} variant={p === "TCP" ? "info" : "warning"} className="px-1 py-0 font-sans text-[10px]">{p}</Badge>)}
+            {rule.enable_tcp && (rule.proxy_protocol || 0) > 0 && d.protocols.includes("TCP") && (
+              <Tooltip content="TCP 连接向落地机发送 PROXY 头以传递用户真实 IP"><Badge variant="secondary" className="px-1 py-0 font-sans text-[10px]">PROXY v{rule.proxy_protocol}</Badge></Tooltip>
+            )}
           </div>
         ))}
       </div>
