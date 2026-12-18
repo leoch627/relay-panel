@@ -14,10 +14,28 @@ export function useHashRoute<T extends string>(valid: readonly T[], fallback: T)
     return () => window.removeEventListener("hashchange", onHash);
   }, [parse]);
 
-  const navigate = useCallback((next: T) => {
-    if (location.hash !== `#/${next}`) location.hash = `/${next}`;
+  // query 用于跨页带筛选条件，如 navigate("rules", "q=hk-01")
+  const navigate = useCallback((next: T, query = "") => {
+    const target = `#/${next}${query ? `?${query}` : ""}`;
+    if (location.hash !== target) location.hash = target.slice(1);
     setRoute(next);
   }, []);
 
   return [route, navigate] as const;
+}
+
+// 读写当前 hash 里 ? 后面的参数（筛选、搜索、排序），刷新或分享链接后保持
+export function readHashParams(): URLSearchParams {
+  const i = location.hash.indexOf("?");
+  return new URLSearchParams(i >= 0 ? location.hash.slice(i + 1) : "");
+}
+
+export function writeHashParams(params: Record<string, string | null | undefined>) {
+  const base = location.hash.split("?")[0] || "#/";
+  const next = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) if (v) next.set(k, v);
+  const qs = next.toString();
+  const url = `${location.pathname}${location.search}${base}${qs ? `?${qs}` : ""}`;
+  // replaceState 不触发 hashchange，也不会在浏览器历史里每敲一个字就多一条记录
+  if (url !== `${location.pathname}${location.search}${location.hash}`) history.replaceState(history.state, "", url);
 }

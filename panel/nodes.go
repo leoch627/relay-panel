@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 )
@@ -19,6 +20,7 @@ type Node struct {
 	ReportJSON string    `json:"report_json"`          // 最近一次上报原文
 	Deleting   bool      `json:"deleting"`             //保留密钥直到节点确认已清理实例
 	UpgradeTo  string    `json:"upgrade_to,omitempty"` //管理员要求升级到的版本标签，节点达到后清除
+	Address    string    `json:"address,omitempty"`    //用户连接该节点用的公网地址或域名，仅用于展示和复制入口
 }
 
 func cloneNode(n *Node) *Node { cp := *n; return &cp }
@@ -95,6 +97,67 @@ func (s *Store) GetNodeByKey(key string) *Node {
 		}
 	}
 	return nil
+}
+
+// validNodeAddress 只接受主机名或 IP（不含端口、路径和空白），留空表示未设置。
+func validNodeAddress(addr string) bool {
+	if addr == "" {
+		return true
+	}
+	if len(addr) > 253 || strings.ContainsAny(addr, " \t\r\n/?#@") {
+		return false
+	}
+	if ip := net.ParseIP(strings.Trim(addr, "[]")); ip != nil {
+		return true
+	}
+	for _, label := range strings.Split(addr, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+		for _, c := range label {
+			if !(c == '-' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// UpdateNode 修改节点名称和入口地址；不影响密钥、规则和节点上运行中的实例。
+func (s *Store) UpdateNode(id int64, name, address *string) (*Node, error) {
+	var newName, newAddr string
+	if name != nil {
+		newName = strings.TrimSpace(*name)
+		if len(newName) < 1 || len(newName) > 64 {
+			return nil, fmt.Errorf("节点名长度需在 1-64 之间")
+		}
+	}
+	if address != nil {
+		newAddr = strings.TrimSpace(*address)
+		if !validNodeAddress(newAddr) {
+			return nil, fmt.Errorf("入口地址只填 IP 或域名，不要带端口和协议")
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var node *Node
+	for _, n := range s.st.Nodes {
+		if n.ID == id {
+			node = n
+		} else if name != nil && strings.EqualFold(n.Name, newName) {
+			return nil, ErrDuplicate
+		}
+	}
+	if node == nil {
+		return nil, ErrNotFound
+	}
+	if name != nil {
+		node.Name = newName
+	}
+	if address != nil {
+		node.Address = newAddr
+	}
+	return cloneNode(node), s.saveLocked()
 }
 
 // RegenerateNodeKey 重置密钥；旧密钥立即失效（被控机会持续 401 并保持现有实例）。

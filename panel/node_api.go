@@ -170,6 +170,7 @@ func (a *API) handleNodesList(w http.ResponseWriter, r *http.Request) {
 			"last_seen":  isoTime(n.LastSeen),
 			"rule_count": ruleCount[n.ID],
 			"deleting":   n.Deleting,
+			"address":    n.Address,
 			"report": map[string]any{
 				"at":       isoTime(rep.At),
 				"machine":  rep.Machine,
@@ -216,6 +217,36 @@ func (a *API) handleNodeCreate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"node": map[string]any{
 		"id": n.ID, "name": n.Name, "key": n.Key,
 	}})
+}
+
+func (a *API) handleNodeUpdate(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := a.requireAdmin(w, r); !ok {
+		return
+	}
+	id, err := parseID(r.PathValue("id"))
+	if err != nil {
+		errJSON(w, 400, "节点 ID 不合法")
+		return
+	}
+	var req struct {
+		Name    *string `json:"name"`
+		Address *string `json:"address"`
+	}
+	if err := readBody(r, &req); err != nil {
+		errJSON(w, 400, "请求格式错误")
+		return
+	}
+	n, err := a.store.UpdateNode(id, req.Name, req.Address)
+	switch {
+	case err == ErrNotFound:
+		errJSON(w, 404, "节点不存在")
+	case err == ErrDuplicate:
+		errJSON(w, 409, "节点名已存在")
+	case err != nil:
+		errJSON(w, 400, err.Error())
+	default:
+		writeJSON(w, 200, map[string]any{"node": map[string]any{"id": n.ID, "name": n.Name, "address": n.Address}})
+	}
 }
 
 func (a *API) handleNodeDelete(w http.ResponseWriter, r *http.Request) {

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
-import { ChevronDown, Loader2, SlidersHorizontal } from "lucide-react";
+import { ChevronDown, Dices, Loader2, SlidersHorizontal } from "lucide-react";
 import { api, ADV, errMsg, type NodeInfo, type Rule } from "@/api";
 import { bytesToGBText, cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -10,6 +10,7 @@ import { Label } from "@/components/ui/label";
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { NodeSelect } from "@/components/node-select";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { RATE_UNITS, applyPastedPort, autoTag, listenersConflict, pickFreePort, rateError, rateFromKBps, rateToKBps, splitHostPort, type RateUnit } from "@/lib/ruleForm";
 
 export type SheetMode = "create" | "edit" | "duplicate";
 
@@ -17,14 +18,14 @@ interface RuleForm {
   tag: string; remark: string; listen_ip: string; listen_port: string;
   remote_host: string; remote_tcp_port: string; remote_udp_port: string;
   enable_tcp: boolean; enable_udp: boolean; node_id: string;
-  rate_limit_kbps: string; traffic_quota_gb: string; advanced: Record<string, string>;
+  rate_limit: string; rate_unit: RateUnit; traffic_quota_gb: string; advanced: Record<string, string>;
   proxy_protocol: string;
 }
 
 const emptyForm: RuleForm = {
   tag: "", remark: "", listen_ip: "0.0.0.0", listen_port: "", remote_host: "",
   remote_tcp_port: "", remote_udp_port: "", enable_tcp: true, enable_udp: true,
-  node_id: "0", rate_limit_kbps: "", traffic_quota_gb: "", advanced: {}, proxy_protocol: "0",
+  node_id: "0", rate_limit: "", rate_unit: "mbps", traffic_quota_gb: "", advanced: {}, proxy_protocol: "0",
 };
 
 // 节点上报的 tcp_pool --version 带特性列表；没有特性列表（未上报）时不判定
@@ -34,12 +35,13 @@ const nodeLacksProxyProtocol = (n?: NodeInfo) => {
 };
 
 function fromRule(r: Rule): RuleForm {
+  const rate = rateFromKBps(r.rate_limit_kbps);
   return {
     tag: r.tag, remark: r.remark, listen_ip: r.listen_ip, listen_port: String(r.listen_port), remote_host: r.remote_host,
     remote_tcp_port: r.enable_tcp && r.remote_tcp_port ? String(r.remote_tcp_port) : "",
     remote_udp_port: r.enable_udp && r.remote_udp_port ? String(r.remote_udp_port) : "",
     enable_tcp: r.enable_tcp, enable_udp: r.enable_udp, node_id: String(r.node_id),
-    rate_limit_kbps: r.rate_limit_kbps ? String(r.rate_limit_kbps) : "",
+    rate_limit: rate.value, rate_unit: rate.unit,
     traffic_quota_gb: bytesToGBText(r.traffic_quota_bytes),
     advanced: Object.fromEntries(Object.entries(r.advanced || {}).map(([k, v]) => [k, String(v)])),
     proxy_protocol: String(r.proxy_protocol || 0),
@@ -83,8 +85,8 @@ function ProtoCard({ checked, onChange, title, desc }: { checked: boolean; onCha
   );
 }
 
-export function RuleSheet({ open, mode, rule, nodes, onClose, onSaved }: {
-  open: boolean; mode: SheetMode; rule: Rule | null; nodes: NodeInfo[]; onClose: () => void; onSaved: () => void;
+export function RuleSheet({ open, mode, rule, nodes, rules, onClose, onSaved }: {
+  open: boolean; mode: SheetMode; rule: Rule | null; nodes: NodeInfo[]; rules: Rule[]; onClose: () => void; onSaved: () => void;
 }) {
   const [f, setF] = useState<RuleForm>(emptyForm);
   const [origQuota, setOrigQuota] = useState({ text: "", bytes: 0 });
@@ -98,7 +100,7 @@ export function RuleSheet({ open, mode, rule, nodes, onClose, onSaved }: {
     setSubmitted(false);
     if (rule) {
       const form = fromRule(rule);
-      if (mode === "duplicate") form.tag = "";
+      if (mode === "duplicate") { form.tag = ""; form.listen_port = ""; }
       setF(form);
       setOrigQuota({ text: form.traffic_quota_gb, bytes: rule.traffic_quota_bytes });
       setAdvOpen(Object.keys(rule.advanced || {}).length > 0);
@@ -111,15 +113,41 @@ export function RuleSheet({ open, mode, rule, nodes, onClose, onSaved }: {
 
   const set = <K extends keyof RuleForm>(k: K, v: RuleForm[K]) => setF((p) => ({ ...p, [k]: v }));
 
+  // 同一节点上已占用的监听端口（编辑时排除自己），只用于随机挑空闲端口
+  const usedPorts = useMemo(() => rules.filter((r) => String(r.node_id) === f.node_id && (!editing || r.tag !== rule?.tag)).map((r) => r.listen_port), [rules, f.node_id, editing, rule]);
+  const nodeName = f.node_id === "0" ? "local" : nodes.find((n) => String(n.id) === f.node_id)?.name || "";
+  const suggestedTag = isPort(f.listen_port) ? autoTag(nodeName, f.listen_port, rules.map((r) => r.tag)) : "";
+  const tagValue = editing ? f.tag.trim() : f.tag.trim() || suggestedTag;
+  const rateKB = rateToKBps(f.rate_limit, f.rate_unit);
+  const rateErr = rateError(f.rate_limit, f.rate_unit);
+  // 和服务端同样的冲突规则：协议和监听地址都重叠才算占用
+  const conflictWith = useMemo(() => {
+    if (!isPort(f.listen_port)) return undefined;
+    const me = { node_id: Number(f.node_id) || 0, listen_ip: f.listen_ip.trim(), listen_port: Number(f.listen_port), enable_tcp: f.enable_tcp, enable_udp: f.enable_udp };
+    return rules.find((r) => (!editing || r.tag !== rule?.tag) && listenersConflict(me, { ...r, node_id: r.node_id || 0 }));
+  }, [rules, f.node_id, f.listen_ip, f.listen_port, f.enable_tcp, f.enable_udp, editing, rule]);
+
+  // 远端地址粘贴成 1.2.3.4:443 时自动拆出端口
+  const onHostBlur = () => {
+    const hp = splitHostPort(f.remote_host);
+    if (!hp) return;
+    const { next, keptUdp } = applyPastedPort({ ...f, remote_host: hp.host }, hp.port);
+    setF(next);
+    if (keptUdp) toast.info(`远端 TCP 端口已改为 ${hp.port}`, { description: `UDP 端口仍是单独设置的 ${f.remote_udp_port}，需要的话一起改。` });
+  };
+
   const errors = useMemo(() => {
     const e: Partial<Record<keyof RuleForm, string>> = {};
-    if (!TAG_RE.test(f.tag.trim())) e.tag = "字母、数字、下划线或横杠，1-32 位";
+    if (f.tag.trim() && !TAG_RE.test(f.tag.trim())) e.tag = "字母、数字、下划线或横杠，1-32 位";
+    else if (!editing && f.tag.trim() && rules.some((r) => r.tag === f.tag.trim())) e.tag = "这个标签已被使用";
     if (!isPort(f.listen_port)) e.listen_port = "端口需在 1-65535";
+    else if (conflictWith) e.listen_port = `和转发 ${conflictWith.tag} 的监听冲突`;
     if (!f.remote_host.trim()) e.remote_host = "请填写落地机 IP 或域名";
+    else if (/\s/.test(f.remote_host.trim()) || (splitHostPort(f.remote_host) && !f.remote_host.trim().startsWith("["))) e.remote_host = "地址里不要带端口，端口填在下面";
     if (!f.enable_tcp && !f.enable_udp) e.enable_tcp = "TCP / UDP 至少启用一个";
     if (f.enable_tcp && !isPort(f.remote_tcp_port)) e.remote_tcp_port = "端口需在 1-65535";
     if (f.enable_udp && (f.remote_udp_port || !f.enable_tcp) && !isPort(f.remote_udp_port)) e.remote_udp_port = "端口需在 1-65535";
-    if (f.rate_limit_kbps && !/^\d+$/.test(f.rate_limit_kbps)) e.rate_limit_kbps = "请输入非负整数";
+    if (rateErr) e.rate_limit = rateErr;
     if (f.traffic_quota_gb && !(Number(f.traffic_quota_gb) >= 0)) e.traffic_quota_gb = "请输入非负数";
     if (nodes.some((n) => String(n.id) === f.node_id && n.deleting)) e.node_id = "该节点正在清理，请选择其他节点";
     if (f.proxy_protocol !== "0" && f.enable_tcp && nodeLacksProxyProtocol(nodes.find((n) => String(n.id) === f.node_id))) {
@@ -128,7 +156,7 @@ export function RuleSheet({ open, mode, rule, nodes, onClose, onSaved }: {
     const badAdv = Object.entries(f.advanced).find(([, v]) => v !== "" && !/^\d+$/.test(v));
     if (badAdv) e.advanced = `${badAdv[0]} 需为非负整数`;
     return e;
-  }, [f, nodes]);
+  }, [f, nodes, rules, editing, conflictWith, rateErr]);
   const err = (k: keyof RuleForm) => (submitted ? errors[k] : undefined);
   const advCount = Object.values(f.advanced).filter((v) => v !== "").length;
 
@@ -139,13 +167,13 @@ export function RuleSheet({ open, mode, rule, nodes, onClose, onSaved }: {
     if (first) { toast.error(first); return; }
     const quotaBytes = f.traffic_quota_gb === origQuota.text ? origQuota.bytes : Math.round((parseFloat(f.traffic_quota_gb) || 0) * 1073741824);
     const body = {
-      tag: f.tag.trim(), remark: f.remark.trim(), listen_ip: f.listen_ip.trim(),
+      tag: tagValue, remark: f.remark.trim(), listen_ip: f.listen_ip.trim(),
       listen_port: Number(f.listen_port), remote_host: f.remote_host.trim(),
       remote_tcp_port: f.enable_tcp ? Number(f.remote_tcp_port) : 0,
       remote_udp_port: f.enable_udp ? Number(f.remote_udp_port || f.remote_tcp_port) : 0,
       enable_tcp: f.enable_tcp, enable_udp: f.enable_udp,
       node_id: Number(f.node_id) || 0,
-      rate_limit_kbps: Number(f.rate_limit_kbps) || 0,
+      rate_limit_kbps: rateKB || 0,
       traffic_quota_bytes: quotaBytes,
       proxy_protocol: f.enable_tcp ? Number(f.proxy_protocol) || 0 : 0,
       advanced: Object.fromEntries(Object.entries(f.advanced).filter(([, v]) => v !== "").map(([k, v]) => [k, parseInt(v, 10)])),
@@ -158,7 +186,7 @@ export function RuleSheet({ open, mode, rule, nodes, onClose, onSaved }: {
     } catch (e) { toast.error(errMsg(e)); } finally { setSaving(false); }
   };
 
-  const rate = Number(f.rate_limit_kbps) || 0;
+  const rate = rateKB || 0;
 
   return (
     <Sheet open={open} onOpenChange={(v) => !v && onClose()}>
@@ -171,8 +199,8 @@ export function RuleSheet({ open, mode, rule, nodes, onClose, onSaved }: {
           <SheetBody className="space-y-8">
             <Section title="基本信息">
               <div className="grid gap-4 sm:grid-cols-2">
-                <Field label="标签" htmlFor="r-tag" error={err("tag")} hint={editing ? "标签创建后不可修改" : "唯一标识，如 HK-JP-01"}>
-                  <Input id="r-tag" value={f.tag} disabled={editing} placeholder="HK-JP-01" aria-invalid={!!err("tag")} onChange={(e) => set("tag", e.target.value)} autoFocus={!editing} />
+                <Field label="标签" htmlFor="r-tag" error={err("tag")} hint={editing ? "标签创建后不可修改" : f.tag.trim() ? "唯一标识，字母数字横杠" : suggestedTag ? `留空将使用 ${suggestedTag}` : "可留空，按节点和端口自动生成"}>
+                  <Input id="r-tag" value={f.tag} disabled={editing} placeholder={suggestedTag || "可留空自动生成"} aria-invalid={!!err("tag")} onChange={(e) => set("tag", e.target.value)} />
                 </Field>
                 <Field label="备注" htmlFor="r-remark" hint="可选">
                   <Input id="r-remark" value={f.remark} placeholder="如 电信优化线路" onChange={(e) => set("remark", e.target.value)} />
@@ -189,14 +217,19 @@ export function RuleSheet({ open, mode, rule, nodes, onClose, onSaved }: {
                   <Input id="r-lip" className="font-mono" value={f.listen_ip} placeholder="0.0.0.0" onChange={(e) => set("listen_ip", e.target.value)} />
                 </Field>
                 <Field label="监听端口" htmlFor="r-lport" error={err("listen_port")}>
-                  <Input id="r-lport" className="font-mono" inputMode="numeric" value={f.listen_port} placeholder="20000" aria-invalid={!!err("listen_port")} onChange={(e) => set("listen_port", e.target.value)} />
+                  <div className="flex gap-1.5">
+                    <Input id="r-lport" className="font-mono" inputMode="numeric" value={f.listen_port} placeholder="20000" aria-invalid={!!err("listen_port")} onChange={(e) => set("listen_port", e.target.value)} autoFocus={!editing} />
+                    <Button type="button" variant="outline" size="icon" title="随机一个空闲端口" onClick={() => { const p = pickFreePort(usedPorts); if (p) set("listen_port", String(p)); }}>
+                      <Dices /><span className="sr-only">随机空闲端口</span>
+                    </Button>
+                  </div>
                 </Field>
               </div>
             </Section>
 
             <Section title="落地" description="流量最终转发到的目标">
-              <Field label="远端地址" htmlFor="r-host" error={err("remote_host")}>
-                <Input id="r-host" className="font-mono" value={f.remote_host} placeholder="1.2.3.4 或 example.com" aria-invalid={!!err("remote_host")} onChange={(e) => set("remote_host", e.target.value)} />
+              <Field label="远端地址" htmlFor="r-host" error={err("remote_host")} hint="可以直接粘贴 1.2.3.4:443，端口会自动拆到下面">
+                <Input id="r-host" className="font-mono" value={f.remote_host} placeholder="1.2.3.4 或 example.com" aria-invalid={!!err("remote_host")} onChange={(e) => set("remote_host", e.target.value)} onBlur={onHostBlur} />
               </Field>
               <div className="grid gap-3 sm:grid-cols-2">
                 <ProtoCard checked={f.enable_tcp} onChange={(v) => set("enable_tcp", v)} title="TCP" desc="预连接池加速，支持 splice 零拷贝" />
@@ -241,8 +274,14 @@ export function RuleSheet({ open, mode, rule, nodes, onClose, onSaved }: {
 
             <Section title="限制" description="0 或留空表示不限">
               <div className="grid gap-4 sm:grid-cols-2">
-                <Field label="限速（KB/s，上下行各自）" htmlFor="r-rate" error={err("rate_limit_kbps")} hint={rate ? `≈ ${((rate * 8) / 1024).toFixed(rate < 128 ? 2 : 0)} Mbps` : "不限速"}>
-                  <Input id="r-rate" inputMode="numeric" value={f.rate_limit_kbps} placeholder="10240" aria-invalid={!!err("rate_limit_kbps")} onChange={(e) => set("rate_limit_kbps", e.target.value)} />
+                <Field label="限速（上下行各自）" htmlFor="r-rate" error={err("rate_limit")} hint={rate ? `= ${rate} KB/s ≈ ${((rate * 8) / 1024).toFixed(rate < 128 ? 2 : 0)} Mbps` : "不限速"}>
+                  <div className="flex gap-1.5">
+                    <Input id="r-rate" inputMode="decimal" value={f.rate_limit} placeholder={f.rate_unit === "mbps" ? "100" : f.rate_unit === "mbs" ? "10" : "10240"} aria-invalid={!!err("rate_limit")} onChange={(e) => set("rate_limit", e.target.value)} />
+                    <Select value={f.rate_unit} onValueChange={(v) => set("rate_unit", v as RateUnit)}>
+                      <SelectTrigger className="w-24 shrink-0" aria-label="限速单位"><SelectValue /></SelectTrigger>
+                      <SelectContent>{RATE_UNITS.map((u) => <SelectItem key={u.value} value={u.value}>{u.label}</SelectItem>)}</SelectContent>
+                    </Select>
+                  </div>
                 </Field>
                 <Field label="流量配额（GB）" htmlFor="r-quota" error={err("traffic_quota_gb")} hint="达到后自动停机，重新启动会清零用量">
                   <Input id="r-quota" inputMode="decimal" value={f.traffic_quota_gb} placeholder="100" aria-invalid={!!err("traffic_quota_gb")} onChange={(e) => set("traffic_quota_gb", e.target.value)} />

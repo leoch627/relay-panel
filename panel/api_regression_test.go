@@ -248,6 +248,37 @@ func TestUDPOnlyAndSeparateProtocolsCanSharePort(t *testing.T) {
 	}
 }
 
+func TestIPv6ListenAliasesConflict(t *testing.T) {
+	a, mux, _ := testAPI(t)
+	first := testRule("v6a", 1)
+	first.ListenIP = "::1"
+	first.ListenPort = 28001
+	if err := a.store.CreateRule(first); err != nil {
+		t.Fatal(err)
+	}
+	alias := *first
+	alias.Tag = "v6b"
+	alias.ListenIP = "0:0:0:0:0:0:0:1"
+	if w := testCall(t, mux, "POST", "/api/rules", alias); w.Code != 409 {
+		t.Fatalf("expanded IPv6 alias accepted: %d %s", w.Code, w.Body.String())
+	}
+	other := alias
+	other.Tag = "v6c"
+	other.ListenIP = "2001:db8:0:0:0:0:0:2"
+	if w := testCall(t, mux, "POST", "/api/rules", other); w.Code != 200 {
+		t.Fatalf("distinct IPv6 rejected: %d %s", w.Code, w.Body.String())
+	}
+	if got := a.store.GetRule("v6c").ListenIP; got != "2001:db8::2" {
+		t.Fatalf("listen IP not canonicalized: %q", got)
+	}
+	wild := alias
+	wild.Tag = "v6d"
+	wild.ListenIP = "0:0::0"
+	if w := testCall(t, mux, "POST", "/api/rules", wild); w.Code != 409 {
+		t.Fatalf("expanded :: accepted: %d", w.Code)
+	}
+}
+
 func TestFailedUserDeleteAndDemotionHaveNoSideEffects(t *testing.T) {
 	a, mux, _ := testAPI(t)
 	r := testRule("bob", 3)
