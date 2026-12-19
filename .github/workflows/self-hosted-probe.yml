@@ -1,9 +1,0 @@
-name: self-hosted-runner-probe
-on:
-  push:
-    branches: [claude/self-hosted-runner-test]
-jobs:
-  probe:
-    runs-on: self-hosted
-    steps:
-      - run: echo "self-hosted runner OK on $(hostname), $(uname -m)"
