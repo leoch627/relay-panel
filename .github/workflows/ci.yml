@@ -167,7 +167,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+      # 账单锁下 Actions 产物存储配额为 0，上传失败不影响发版
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: dist-binaries
           path: dist/*
@@ -184,6 +186,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
+      # 自建 runner：构建缓存放本机目录，不用 GitHub Actions 缓存（账单锁下不可用）
+      - name: Locate local buildx cache
+        run: |
+          echo "BUILDX_CACHE=$HOME/.cache/buildx/${GITHUB_REPOSITORY#*/}" >> "$GITHUB_ENV"
+          mkdir -p "$HOME/.cache/buildx"
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -204,5 +211,10 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=local,src=${{ env.BUILDX_CACHE }}
+          cache-to: type=local,dest=${{ env.BUILDX_CACHE }}-new,mode=max
+      - name: Rotate local buildx cache
+        if: success()
+        run: |
+          rm -rf "$BUILDX_CACHE"
+          mv "$BUILDX_CACHE-new" "$BUILDX_CACHE"
