@@ -20,12 +20,13 @@ interface RuleForm {
   enable_tcp: boolean; enable_udp: boolean; node_id: string;
   rate_limit: string; rate_unit: RateUnit; traffic_quota_gb: string; advanced: Record<string, string>;
   proxy_protocol: string;
+  tunnel_exit_id: string; // "0" 直连落地
 }
 
 const emptyForm: RuleForm = {
   tag: "", remark: "", listen_ip: "0.0.0.0", listen_port: "", remote_host: "",
   remote_tcp_port: "", remote_udp_port: "", enable_tcp: true, enable_udp: true,
-  node_id: "0", rate_limit: "", rate_unit: "mbps", traffic_quota_gb: "", advanced: {}, proxy_protocol: "0",
+  node_id: "0", rate_limit: "", rate_unit: "mbps", traffic_quota_gb: "", advanced: {}, proxy_protocol: "0", tunnel_exit_id: "0",
 };
 
 // 节点上报的 tcp_pool --version 带特性列表；没有特性列表（未上报）时不判定
@@ -45,6 +46,7 @@ function fromRule(r: Rule): RuleForm {
     traffic_quota_gb: bytesToGBText(r.traffic_quota_bytes),
     advanced: Object.fromEntries(Object.entries(r.advanced || {}).map(([k, v]) => [k, String(v)])),
     proxy_protocol: String(r.proxy_protocol || 0),
+    tunnel_exit_id: String(r.tunnel_exit_id || 0),
   };
 }
 
@@ -112,6 +114,10 @@ export function RuleSheet({ open, mode, rule, nodes, rules, onClose, onSaved }: 
   }, [open, rule, mode]);
 
   const set = <K extends keyof RuleForm>(k: K, v: RuleForm[K]) => setF((p) => ({ ...p, [k]: v }));
+  const tunnel = f.tunnel_exit_id !== "0";
+  // 隧道只走 TCP：切到隧道时关掉 UDP
+  const setTunnel = (v: string) => setF((p) => ({ ...p, tunnel_exit_id: v, ...(v !== "0" ? { enable_tcp: true, enable_udp: false } : {}) }));
+  const exitCandidates = nodes.filter((n) => String(n.id) !== f.node_id && !n.deleting);
 
   // 同一节点上已占用的监听端口（编辑时排除自己），只用于随机挑空闲端口
   const usedPorts = useMemo(() => rules.filter((r) => String(r.node_id) === f.node_id && (!editing || r.tag !== rule?.tag)).map((r) => r.listen_port), [rules, f.node_id, editing, rule]);
@@ -150,6 +156,14 @@ export function RuleSheet({ open, mode, rule, nodes, rules, onClose, onSaved }: 
     if (rateErr) e.rate_limit = rateErr;
     if (f.traffic_quota_gb && !(Number(f.traffic_quota_gb) >= 0)) e.traffic_quota_gb = "请输入非负数";
     if (nodes.some((n) => String(n.id) === f.node_id && n.deleting)) e.node_id = "该节点正在清理，请选择其他节点";
+    if (tunnel) {
+      const exit = nodes.find((n) => String(n.id) === f.tunnel_exit_id);
+      if (f.node_id === "0") e.tunnel_exit_id = "TLS 隧道的中转要放在被控节点上，请先选择运行节点";
+      else if (!exit || f.tunnel_exit_id === f.node_id) e.tunnel_exit_id = "请选择另一个节点作为出口";
+      else if (!exit.tunnel_port || !exit.address) e.tunnel_exit_id = `出口节点 ${exit.name} 还没设置入口地址和隧道端口（节点页编辑）`;
+      else if (!exit.tunnel_ready) e.tunnel_exit_id = `出口节点 ${exit.name} 还没上报隧道证书，请确认它已升级并在线`;
+      if (f.enable_udp) e.enable_tcp = "TLS 隧道只转发 TCP，请关闭 UDP";
+    }
     if (f.proxy_protocol !== "0" && f.enable_tcp && nodeLacksProxyProtocol(nodes.find((n) => String(n.id) === f.node_id))) {
       e.proxy_protocol = "该节点的 tcp_pool 内核不支持 PROXY protocol，请先升级节点";
     }
@@ -176,6 +190,7 @@ export function RuleSheet({ open, mode, rule, nodes, rules, onClose, onSaved }: 
       rate_limit_kbps: rateKB || 0,
       traffic_quota_bytes: quotaBytes,
       proxy_protocol: f.enable_tcp ? Number(f.proxy_protocol) || 0 : 0,
+      tunnel_exit_id: tunnel ? Number(f.tunnel_exit_id) : 0,
       advanced: Object.fromEntries(Object.entries(f.advanced).filter(([, v]) => v !== "").map(([k, v]) => [k, parseInt(v, 10)])),
     };
     setSaving(true);
@@ -231,9 +246,32 @@ export function RuleSheet({ open, mode, rule, nodes, rules, onClose, onSaved }: 
               <Field label="远端地址" htmlFor="r-host" error={err("remote_host")} hint="可以直接粘贴 1.2.3.4:443，端口会自动拆到下面">
                 <Input id="r-host" className="font-mono" value={f.remote_host} placeholder="1.2.3.4 或 example.com" aria-invalid={!!err("remote_host")} onChange={(e) => set("remote_host", e.target.value)} onBlur={onHostBlur} />
               </Field>
+              <Field
+                label="转发方式"
+                htmlFor="r-tunnel"
+                error={err("tunnel_exit_id")}
+                hint={tunnel
+                  ? "中转节点 → TLS 加密隧道 → 出口节点 → 落地。限速、配额、统计和 PROXY 头仍在中转节点上处理，落地机拿到的仍是用户真实 IP。出口需要在节点页设置入口地址和隧道端口，并放行该端口。"
+                  : "中转节点直接连接落地机。"}
+              >
+                <Select value={f.tunnel_exit_id} onValueChange={setTunnel}>
+                  <SelectTrigger id="r-tunnel" aria-invalid={!!err("tunnel_exit_id")}><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="0">直连落地</SelectItem>
+                    {exitCandidates.map((n) => (
+                      <SelectItem key={n.id} value={String(n.id)} disabled={!n.tunnel_port || !n.address}>
+                        TLS 隧道，出口 {n.name}{n.tunnel_port && n.address ? ` · ${n.address}:${n.tunnel_port}` : "（未设置隧道端口）"}
+                      </SelectItem>
+                    ))}
+                    {tunnel && !exitCandidates.some((n) => String(n.id) === f.tunnel_exit_id) && (
+                      <SelectItem value={f.tunnel_exit_id} disabled>TLS 隧道（出口节点不可用）</SelectItem>
+                    )}
+                  </SelectContent>
+                </Select>
+              </Field>
               <div className="grid gap-3 sm:grid-cols-2">
                 <ProtoCard checked={f.enable_tcp} onChange={(v) => set("enable_tcp", v)} title="TCP" desc="预连接池加速，支持 splice 零拷贝" />
-                <ProtoCard checked={f.enable_udp} onChange={(v) => set("enable_udp", v)} title="UDP" desc="会话级转发，适合游戏 / DNS / QUIC" />
+                <ProtoCard checked={f.enable_udp} onChange={(v) => set("enable_udp", v)} title="UDP" desc={tunnel ? "TLS 隧道不转发 UDP" : "会话级转发，适合游戏 / DNS / QUIC"} />
               </div>
               {err("enable_tcp") && <p className="-mt-2 text-xs text-destructive">{err("enable_tcp")}</p>}
               <div className="grid gap-4 sm:grid-cols-2">

@@ -190,6 +190,7 @@ type ruleDTO struct {
 	RateLimitKBps     int            `json:"rate_limit_kbps"`     //实例限速 KB/s，0不限
 	TrafficQuotaBytes int64          `json:"traffic_quota_bytes"` //流量配额字节，0不限
 	ProxyProtocol     int            `json:"proxy_protocol"`      //PROXY protocol：0关闭 1=v1 2=v2
+	TunnelExitID      int64          `json:"tunnel_exit_id"`      //TLS 隧道出口节点，0 直连
 }
 
 // validateRule 校验失败时直接写出错误响应并返回 nil。
@@ -254,6 +255,9 @@ func (a *API) checkRule(req *ruleDTO, existingTag string) (*Rule, int, string) {
 	} else if req.ProxyProtocol > 0 && a.sd != nil && !a.sd.KernelSupportsProxyProtocol() {
 		return nil, 400, "本机 tcp_pool 内核不支持 PROXY protocol，请重新执行安装脚本更新内核"
 	}
+	if msg := a.checkTunnel(req); msg != "" {
+		return nil, 400, msg
+	}
 	if a.store.PortInUse(&Rule{NodeID: req.NodeID, ListenIP: req.ListenIP, ListenPort: req.ListenPort, EnableTCP: req.EnableTCP, EnableUDP: req.EnableUDP}, existingTag) {
 		return nil, 409, fmt.Sprintf("该节点上监听 %s:%d 已被其他规则占用", req.ListenIP, req.ListenPort)
 	}
@@ -281,7 +285,39 @@ func (a *API) checkRule(req *ruleDTO, existingTag string) (*Rule, int, string) {
 		RateLimitKBps:     req.RateLimitKBps,
 		TrafficQuotaBytes: req.TrafficQuotaBytes,
 		ProxyProtocol:     req.ProxyProtocol,
+		TunnelExitID:      req.TunnelExitID,
 	}, 200, ""
+}
+
+// checkTunnel 校验 TLS 隧道设置；回环端口分配和出口端口冲突在保存时由 Store 处理。
+func (a *API) checkTunnel(req *ruleDTO) string {
+	if req.TunnelExitID == 0 {
+		return ""
+	}
+	if req.NodeID == 0 {
+		return "TLS 隧道的中转要放在被控节点上，请先选择中转节点"
+	}
+	if req.TunnelExitID == req.NodeID {
+		return "隧道出口不能是中转节点自己"
+	}
+	if !req.EnableTCP || req.EnableUDP {
+		return "TLS 隧道只转发 TCP，请关闭 UDP"
+	}
+	entry := a.store.GetNode(req.NodeID)
+	exit := a.store.GetNode(req.TunnelExitID)
+	if exit == nil || exit.Deleting {
+		return "所选出口节点不存在或正在清理"
+	}
+	if exit.Address == "" || exit.TunnelPort == 0 {
+		return "出口节点 " + exit.Name + " 还没设置入口地址和隧道端口（节点管理里编辑）"
+	}
+	if !nodeHasFeature(exit, nodeFeatureTLSTunnel) || ParseNodeReport(exit).TunnelFP == "" {
+		return "出口节点 " + exit.Name + " 还没上报隧道证书：请确认它已升级到支持 TLS 隧道的版本并在线"
+	}
+	if entry != nil && entry.ReportJSON != "" && !nodeHasFeature(entry, nodeFeatureTLSTunnel) {
+		return "中转节点 " + entry.Name + " 的客户端版本不支持 TLS 隧道，请先升级节点"
+	}
+	return ""
 }
 
 // nodeKernelSupportsProxyProtocol 按节点最近一次上报的 tcp_pool --version 判断内核能否发送
@@ -307,12 +343,13 @@ func (a *API) handleRulesList(w http.ResponseWriter, r *http.Request) {
 	rules := a.store.ListRules(u.ID, u.IsAdmin)
 	type row struct {
 		Rule
-		Status   UnitStatus   `json:"status"`
-		Stats    *RuleStats   `json:"stats"`
-		Probe    *ProbeResult `json:"probe"`
-		Owner    string       `json:"owner"`
-		NodeName string       `json:"node_name"`
-		MyRule   bool         `json:"my_rule"`
+		Status   UnitStatus     `json:"status"`
+		Stats    *RuleStats     `json:"stats"`
+		Probe    *ProbeResult   `json:"probe"`
+		Owner    string         `json:"owner"`
+		NodeName string         `json:"node_name"`
+		MyRule   bool           `json:"my_rule"`
+		Tunnel   *ruleTunnelRow `json:"tunnel,omitempty"`
 	}
 	// 远端规则状态来自节点最近一次上报
 	nodeReports := map[int64]*NodeReport{}
@@ -374,9 +411,37 @@ func (a *API) handleRulesList(w http.ResponseWriter, r *http.Request) {
 			Owner:    ownerUsername(owner),
 			NodeName: nodeName,
 			MyRule:   rl.OwnerID == u.ID,
+			Tunnel:   a.tunnelRow(rl, nodeReports),
 		})
 	}
 	writeJSON(w, 200, map[string]any{"rules": rows})
+}
+
+// ruleTunnelRow 是规则列表里隧道的展示信息：出口节点名和中转端隧道客户端状态。
+type ruleTunnelRow struct {
+	ExitName string `json:"exit_name"`
+	Active   string `json:"active"` // active / inactive / waiting（出口证书未就绪）/ unknown
+}
+
+func (a *API) tunnelRow(rl *Rule, reports map[int64]*NodeReport) *ruleTunnelRow {
+	if rl.TunnelExitID == 0 {
+		return nil
+	}
+	row := &ruleTunnelRow{ExitName: "(节点已删除)", Active: "unknown"}
+	exit := a.store.GetNode(rl.TunnelExitID)
+	if exit != nil {
+		row.ExitName = exit.Name
+		if rep := reports[exit.ID]; rep == nil || rep.TunnelFP == "" {
+			row.Active = "waiting"
+			return row
+		}
+	}
+	if rep := reports[rl.NodeID]; rep != nil {
+		if st, ok := rep.Tunnels[tunnelClientName(rl.Tag)]; ok {
+			row.Active = st.Active
+		}
+	}
+	return row
 }
 
 func ownerUsername(u *User) string {

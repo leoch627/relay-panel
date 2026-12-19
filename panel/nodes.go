@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -16,11 +17,12 @@ type Node struct {
 	Name       string    `json:"name"`
 	Key        string    `json:"key"`
 	CreatedAt  time.Time `json:"created_at"`
-	LastSeen   time.Time `json:"last_seen"`            // 最近一次心跳
-	ReportJSON string    `json:"report_json"`          // 最近一次上报原文
-	Deleting   bool      `json:"deleting"`             //保留密钥直到节点确认已清理实例
-	UpgradeTo  string    `json:"upgrade_to,omitempty"` //管理员要求升级到的版本标签，节点达到后清除
-	Address    string    `json:"address,omitempty"`    //用户连接该节点用的公网地址或域名，仅用于展示和复制入口
+	LastSeen   time.Time `json:"last_seen"`             // 最近一次心跳
+	ReportJSON string    `json:"report_json"`           // 最近一次上报原文
+	Deleting   bool      `json:"deleting"`              //保留密钥直到节点确认已清理实例
+	UpgradeTo  string    `json:"upgrade_to,omitempty"`  //管理员要求升级到的版本标签，节点达到后清除
+	Address    string    `json:"address,omitempty"`     //用户连接该节点用的公网地址或域名，仅用于展示和复制入口
+	TunnelPort int       `json:"tunnel_port,omitempty"` //作为 TLS 隧道出口时的监听端口，0 表示不当出口
 }
 
 func cloneNode(n *Node) *Node { cp := *n; return &cp }
@@ -35,7 +37,10 @@ type NodeReport struct {
 	Stats         map[string]*RuleStats   `json:"stats,omitempty"`
 	Probes        map[string]*ProbeResult `json:"probes,omitempty"` //节点侧定期测活
 	Error         string                  `json:"error,omitempty"`
-	UpgradeError  string                  `json:"upgrade_error,omitempty"` //节点最近一次在线升级失败的原因
+	UpgradeError  string                  `json:"upgrade_error,omitempty"`      //节点最近一次在线升级失败的原因
+	Features      []string                `json:"features,omitempty"`           //被控端能力标记，例如 tls_tunnel
+	TunnelFP      string                  `json:"tunnel_fingerprint,omitempty"` //出口证书 SHA256，中转端据此固定
+	Tunnels       map[string]UnitStatus   `json:"tunnels,omitempty"`            //本机隧道进程状态
 }
 
 // ---------- store：nodes ----------
@@ -123,8 +128,8 @@ func validNodeAddress(addr string) bool {
 	return true
 }
 
-// UpdateNode 修改节点名称和入口地址；不影响密钥、规则和节点上运行中的实例。
-func (s *Store) UpdateNode(id int64, name, address *string) (*Node, error) {
+// UpdateNode 修改节点名称、入口地址和隧道出口端口；不影响密钥、规则和节点上运行中的实例。
+func (s *Store) UpdateNode(id int64, name, address *string, tunnelPort *int) (*Node, error) {
 	var newName, newAddr string
 	if name != nil {
 		newName = strings.TrimSpace(*name)
@@ -151,13 +156,26 @@ func (s *Store) UpdateNode(id int64, name, address *string) (*Node, error) {
 	if node == nil {
 		return nil, ErrNotFound
 	}
+	next := *node
 	if name != nil {
-		node.Name = newName
+		next.Name = newName
 	}
 	if address != nil {
-		node.Address = newAddr
+		next.Address = newAddr
 	}
-	return cloneNode(node), s.saveLocked()
+	if tunnelPort != nil {
+		next.TunnelPort = *tunnelPort
+	}
+	if msg := s.checkNodeTunnelLocked(&next); msg != "" {
+		return nil, errors.New(msg)
+	}
+	old := *node
+	*node = next
+	if err := s.saveLocked(); err != nil {
+		*node = old
+		return nil, err
+	}
+	return cloneNode(node), nil
 }
 
 // RegenerateNodeKey 重置密钥；旧密钥立即失效（被控机会持续 401 并保持现有实例）。
@@ -193,6 +211,9 @@ func (s *Store) BeginDeleteNode(id int64) (int, error) {
 	}
 	if node == nil {
 		return 0, ErrNotFound
+	}
+	if n := s.tunnelUsersOfExitLocked(id); n > 0 {
+		return 0, fmt.Errorf("该节点是 %d 条规则的 TLS 隧道出口，请先把这些规则改成直连或换出口", n)
 	}
 	oldRules, oldDeleting := s.st.Rules, node.Deleting
 	kept := make([]*Rule, 0, len(oldRules))

@@ -10,10 +10,17 @@ export interface Rule {
   rate_limit_kbps: number; traffic_quota_bytes: number; over_quota: boolean;
   /** PROXY protocol：0 关闭，1 = v1，2 = v2；仅 TCP 生效（旧数据可能缺省） */
   proxy_protocol?: number;
+  /** TLS 隧道出口节点 ID，0 或缺省表示直连落地 */
+  tunnel_exit_id?: number;
+  tunnel_local_port?: number;
+  /** 隧道展示信息：出口节点名与中转端隧道客户端状态（active / inactive / waiting / unknown） */
+  tunnel?: { exit_name: string; active: string } | null;
   status: UnitStatus; stats: RuleStats; probe?: ProbeResult | null; owner: string; node_name: string; my_rule: boolean;
 }
 export interface NodeInfo {
   id: number; name: string; key?: string; online: boolean; deleting?: boolean; last_seen: string; rule_count: number; address?: string;
+  /** 作为 TLS 隧道出口时的监听端口，0 表示不当出口；tunnel_ready 表示节点已上报隧道证书 */
+  tunnel_port?: number; tunnel_ready?: boolean;
   report: { at: string; machine: MachineInfo; tcp_pool: string; panel: string; statuses: Record<string, UnitStatus>; stats?: Record<string, RuleStats> };
 }
 export interface MachineInfo { kernel?: string; hostname?: string; os?: string; cpu_cores?: number; load_avg?: string; mem_total?: number; mem_avail?: number }

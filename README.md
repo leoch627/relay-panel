@@ -105,12 +105,35 @@ UDP-only 的测活使用同端口 TCP 连接作为参考，不能据此证明 UD
 - Xray 读取 PROXY 头的超时约 10 秒，开启后预连接最长保留 8 秒（`PRECONNECT_TTL_MS` 超过 8000 时按 8000 处理）。
 - 内核参数为 `PROXY_PROTOCOL=1|2`，面板写入实例配置并下发到节点，实例重启后生效。被控节点需要使用支持该特性的内核（`tcp_pool --version` 含 `proxy_protocol`）；本机或节点为旧内核时面板拒绝开启；单文件客户端会自动换用内嵌的新内核，主控本机内核需重新执行安装脚本更新（在线升级主控不更新内核）。
 
+## TLS 隧道（gost relay+tls 兼容）
+
+规则的「转发方式」可以选「TLS 隧道」，并指定一个出口节点（也是面板管理的被控节点，可以就是落地机本身）。链路为：
+
+```text
+用户 → 中转节点 tcp_pool → 本机隧道客户端（127.0.0.1） → TLS 加密隧道 → 出口节点 → 落地
+```
+
+- **限速、配额、统计照旧**：都由中转节点的 tcp_pool 负责，隧道只负责加密搬运。
+- **真实 IP**：PROXY 头仍由中转节点的 tcp_pool 写出，在隧道里原样传到落地机，落地端 `acceptProxyProtocol` 照常拿到用户真实 IP（v1 / v2，直连和预连接池两种路径都覆盖测试）。
+- **安全**：出口证书由出口节点自己生成，私钥不离开该节点，中转端固定校验证书指纹（防中间人）。每条规则有独立的随机凭据（用户名为规则标签，密码由主控派生，不出现在规则接口里），出口只允许这条凭据连到该规则的落地地址，不能被当开放代理用。
+- **协议**：隧道里跑的是 gost v3 的 relay 协议（CONNECT + 用户名密码），所以两端都能和官方 gost 的 `relay+tls` 互通。编码格式取自 [go-gost/relay](https://github.com/go-gost/relay)（MIT），见 `panel/relayproto.go`。不需要在节点上另外下载 gost。
+- **进程**：隧道是被控端二进制的 `-tunnel <配置>` 运行方式，systemd 节点上是 `relay-tunnel@c-<标签>`（中转）和 `relay-tunnel@server`（出口）单元，代理重启或升级不打断已有连接；无 systemd 时作为代理的子进程运行。出口增减规则时热加载，已有连接不断开。
+
+使用步骤：
+
+1. 中转和出口节点都升级到支持 TLS 隧道的版本（节点上报能力后才可选）。
+2. 「节点」页编辑出口节点：填入口地址（中转节点连它用的 IP 或域名）和「TLS 隧道出口端口」，并在出口机防火墙放行该 TCP 端口。
+3. 新建或编辑规则：运行节点选中转节点，「转发方式」选「TLS 隧道，出口 …」。
+
+限制：只转发 TCP（UDP 请用直连）；中转必须是被控节点，不能是主控本机；出口不能是中转节点自己。规则表里的测活测的是中转到出口隧道端口这一跳。
+
 ## 构建与验证
 
 ```bash
 python3 tests/test_forwarding.py
 python3 tests/test_udp.py             # macOS/Linux：真实 UDP 数据报处理
 python3 tests/test_linux.py           # Linux：真实 TCP/UDP、限速、背压及半关闭
+python3 tests/test_tunnel.py          # Linux：tcp_pool 经 TLS 隧道到落地，校验 PROXY 头（需要 Go 与 openssl）
 cd panel && go test -race ./... && go vet ./...
 cd frontend && npm ci && npm test && npm run typecheck && npm run build
 ```

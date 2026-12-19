@@ -89,6 +89,11 @@ function RouteCell({ rule, node }: { rule: Rule; node?: NodeInfo }) {
           <div key={d.key} className="flex items-center gap-1.5">
             <span className="max-w-[14rem] truncate">{d.host}:{d.port}</span>
             {d.protocols.map((p) => <Badge key={p} variant={p === "TCP" ? "info" : "warning"} className="px-1 py-0 font-sans text-[10px]">{p}</Badge>)}
+            {rule.tunnel && (
+              <Tooltip content={rule.tunnel.active === "waiting" ? `等待出口节点 ${rule.tunnel.exit_name} 上报隧道证书` : rule.tunnel.active === "active" ? `经 TLS 隧道由 ${rule.tunnel.exit_name} 出口` : `TLS 隧道客户端未运行（${rule.tunnel.active}），出口 ${rule.tunnel.exit_name}`}>
+                <Badge variant={rule.tunnel.active === "active" ? "secondary" : "warning"} className="px-1 py-0 font-sans text-[10px]">TLS → {rule.tunnel.exit_name}</Badge>
+              </Tooltip>
+            )}
             {rule.enable_tcp && (rule.proxy_protocol || 0) > 0 && d.protocols.includes("TCP") && (
               <Tooltip content="TCP 连接向落地机发送 PROXY 头以传递用户真实 IP"><Badge variant="secondary" className="px-1 py-0 font-sans text-[10px]">PROXY v{rule.proxy_protocol}</Badge></Tooltip>
             )}

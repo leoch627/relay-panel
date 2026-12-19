@@ -31,6 +31,9 @@ type ProcessManager struct {
 	binPath  string
 	logDir   string
 	children map[string]*procEntry
+	// command 非 nil 时用它生成子进程（隧道进程），否则按配置文件起 tcp_pool
+	command   func(tag string) *exec.Cmd
+	logPrefix string
 }
 
 type procEntry struct {
@@ -85,12 +88,12 @@ func loadEnvFile(path string) []string {
 }
 
 func (m *ProcessManager) logFile(tag string) string {
-	return m.logDir + "/" + tag + ".log"
+	return m.logDir + "/" + m.logPrefix + tag + ".log"
 }
 
 func (m *ProcessManager) startLocked(tag string) error {
 	if m.run.DryRun {
-		fmt.Printf("[dry-run] spawn %s --config %s/%s.conf\n", m.binPath, m.confDir, tag)
+		fmt.Printf("[dry-run] spawn %s%s\n", m.logPrefix, tag)
 		return nil
 	}
 	if err := os.MkdirAll(m.logDir, 0o755); err != nil {
@@ -100,8 +103,13 @@ func (m *ProcessManager) startLocked(tag string) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(m.binPath)
-	cmd.Env = append(os.Environ(), loadEnvFile(m.confDir+"/"+tag+".conf")...)
+	var cmd *exec.Cmd
+	if m.command != nil {
+		cmd = m.command(tag)
+	} else {
+		cmd = exec.Command(m.binPath)
+		cmd.Env = append(os.Environ(), loadEnvFile(m.confDir+"/"+tag+".conf")...)
+	}
 	cmd.Stdout = logf
 	cmd.Stderr = logf
 	if err := cmd.Start(); err != nil {
