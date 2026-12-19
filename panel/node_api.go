@@ -124,6 +124,7 @@ func (a *API) handleNodeReport(w http.ResponseWriter, r *http.Request) {
 			_ = a.store.SetNodeUpgrade(node.ID, "")
 		}
 	}
+	a.autoUpgradeNode(node, req.PanelVersion)
 	if msg := []rune(req.UpgradeError); len(msg) > 300 {
 		req.UpgradeError = string(msg[:300])
 	}

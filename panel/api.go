@@ -17,7 +17,7 @@ import (
 
 // panelSemver 是版本号的唯一来源：发布标签必须是 "v"+panelSemver（CI 会校验），
 // 在线升级据此比较新旧。
-const panelSemver = "1.3.1"
+const panelSemver = "1.3.2"
 
 const panelVersion = "relay-panel v" + panelSemver + " (tcp_pool v1.8)"
 
@@ -30,6 +30,8 @@ type API struct {
 	traffic *TrafficCollector
 	prober  *Prober
 	updater *Updater
+	// autoNodeUpgrade：节点上报的版本低于主控时，自动下发升级到主控当前版本（PANEL_NODE_AUTO_UPGRADE=0 关闭）
+	autoNodeUpgrade bool
 }
 
 func (a *API) tlsFingerprint() string {
