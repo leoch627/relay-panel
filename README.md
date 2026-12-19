@@ -35,6 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/leoch627/relay-panel/main/panel_ins
 
 - **检查更新**：读取本仓库 GitHub Releases 的最新发布。只在打开该页或点击按钮时访问 GitHub，没有后台定时检查。
 - **升级主控**：下载与架构匹配的发行包，按同一发布里的 `SHA256SUMS` 校验，并确认其自报版本与标签一致，然后替换面板程序并原地重启（旧版本保留为 `relay-panel.bak`）。Docker 部署不支持，请拉取新镜像重建容器。
+- **节点自动升级**：节点上报的版本低于主控时，主控自动下发升级到主控当前版本（不访问 GitHub、不会超过主控版本），所以升级完主控后节点会跟着自动升级。设置 `PANEL_NODE_AUTO_UPGRADE=0`（写入 `/etc/relay-panel/panel.env`）可关闭，改为手动。
 - **升级节点**：主控只向节点下发版本标签，节点自行从 GitHub 下载并做同样的校验后重启代理。节点只升不降，也不接受主控给出的下载地址。systemd 节点的转发不中断；直跑模式的节点会短暂重启转发实例。
 
 注意事项：
