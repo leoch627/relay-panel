@@ -191,7 +191,7 @@ func main() {
 		}
 		if !*dryRun {
 			if !direct {
-				_ = writeFileAtomic("/etc/systemd/system/tcp-pool@.service", []byte(serviceTemplateFor(paths)), 0o644)
+				ensureServiceTemplate(run, "/etc/systemd/system/tcp-pool@.service", paths)
 			}
 			_ = os.MkdirAll(paths.ConfDir, 0o755)
 			_ = os.MkdirAll(filepath.Dir("/etc/relay-panel/slave-state.json"), 0o700)
@@ -262,7 +262,7 @@ func main() {
 
 	if !*dryRun {
 		// 确保 systemd 模板存在（与原版安装脚本相同路径）
-		_ = writeFileAtomic("/etc/systemd/system/tcp-pool@.service", []byte(serviceTemplateFor(paths)), 0o644)
+		ensureServiceTemplate(run, "/etc/systemd/system/tcp-pool@.service", paths)
 		_ = os.MkdirAll(paths.ConfDir, 0o755)
 		if err := sd.SyncAll(store.ListRules(0, true)); err != nil {
 			log.Printf("启动同步配置失败: %v", err)

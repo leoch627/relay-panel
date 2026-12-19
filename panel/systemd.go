@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -294,4 +296,22 @@ func (m *SystemdManager) Logs(tag string, lines int) (string, error) {
 
 func (m *SystemdManager) DaemonReload() {
 	_, _, _ = m.run.Run("systemctl", "daemon-reload")
+}
+
+// ensureServiceTemplate 写入 tcp-pool@ 模板；内容有变化时执行 daemon-reload，
+// 否则 systemd 仍按内存里的旧定义启动实例（例如 v1.3.0 带引号的 EnvironmentFile
+// 导致实例读不到配置），正在自动重启的实例在下一次重启时用上新定义。
+func ensureServiceTemplate(run *Runner, path string, p Paths) bool {
+	want := []byte(serviceTemplateFor(p))
+	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, want) {
+		return false
+	}
+	if err := writeFileAtomic(path, want, 0o644); err != nil {
+		log.Printf("写入 %s 失败: %v", path, err)
+		return false
+	}
+	if _, _, err := run.Run("systemctl", "daemon-reload"); err != nil {
+		log.Printf("systemctl daemon-reload 失败: %v", err)
+	}
+	return true
 }
