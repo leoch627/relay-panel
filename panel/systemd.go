@@ -62,7 +62,9 @@ WantedBy=multi-user.target
 func serviceTemplateFor(p Paths) string {
 	bin := strings.NewReplacer("%", "%%", "$", "$$").Replace(p.TCPPoolBin)
 	s := strings.Replace(serviceTemplate, "ExecStart=/root/tcp_pool", "ExecStart="+strconv.Quote(bin), 1)
-	return strings.Replace(s, "EnvironmentFile=/etc/tcp_pool/%i.conf", "EnvironmentFile="+strconv.Quote(filepath.Join(strings.ReplaceAll(p.ConfDir, "%", "%%"), "%i.conf")), 1)
+	// EnvironmentFile= 不做引号解析：带引号的路径会被 systemd 当作非绝对路径整行忽略，
+	// 实例拿不到任何配置（tcp_pool 报 LOCAL_IP not set）。路径按原样写，只转义 %。
+	return strings.Replace(s, "EnvironmentFile=/etc/tcp_pool/%i.conf", "EnvironmentFile="+filepath.Join(strings.ReplaceAll(p.ConfDir, "%", "%%"), "%i.conf"), 1)
 }
 
 // EnvFileContent 生成 systemd EnvironmentFile 内容，键与底层 tcp_pool.c 一致。
