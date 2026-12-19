@@ -17,7 +17,7 @@ import (
 
 // panelSemver 是版本号的唯一来源：发布标签必须是 "v"+panelSemver（CI 会校验），
 // 在线升级据此比较新旧。
-const panelSemver = "1.3.0"
+const panelSemver = "1.4.0"
 
 const panelVersion = "relay-panel v" + panelSemver + " (tcp_pool v1.8)"
 
@@ -300,9 +300,6 @@ func (a *API) checkTunnel(req *ruleDTO) string {
 	if req.TunnelExitID == req.NodeID {
 		return "隧道出口不能是中转节点自己"
 	}
-	if !req.EnableTCP || req.EnableUDP {
-		return "TLS 隧道只转发 TCP，请关闭 UDP"
-	}
 	entry := a.store.GetNode(req.NodeID)
 	exit := a.store.GetNode(req.TunnelExitID)
 	if exit == nil || exit.Deleting {
@@ -316,6 +313,15 @@ func (a *API) checkTunnel(req *ruleDTO) string {
 	}
 	if entry != nil && entry.ReportJSON != "" && !nodeHasFeature(entry, nodeFeatureTLSTunnel) {
 		return "中转节点 " + entry.Name + " 的客户端版本不支持 TLS 隧道，请先升级节点"
+	}
+	// UDP over 隧道需要两端都是 1.4.0 及以上；旧版出口会拒绝 UDP 请求，旧版中转不监听 UDP
+	if req.EnableUDP {
+		if !nodeHasFeature(exit, nodeFeatureTLSTunnelUDP) {
+			return "出口节点 " + exit.Name + " 的客户端版本不支持经隧道转发 UDP，请先升级节点或关闭 UDP"
+		}
+		if entry != nil && entry.ReportJSON != "" && !nodeHasFeature(entry, nodeFeatureTLSTunnelUDP) {
+			return "中转节点 " + entry.Name + " 的客户端版本不支持经隧道转发 UDP，请先升级节点或关闭 UDP"
+		}
 	}
 	return ""
 }

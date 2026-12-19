@@ -137,7 +137,7 @@ func (s *Slave) desiredTunnels(t *nodeTunnelPayload) map[string][]byte {
 			log.Printf("[slave] 忽略名称不合法的隧道 %q", c.Name)
 			continue
 		}
-		cfg := tunnelConfig{Role: "client", Listen: c.Listen, Server: c.Server, Pin: c.Pin, User: c.User, Pass: c.Pass, Target: c.Target}
+		cfg := tunnelConfig{Role: "client", Listen: c.Listen, Server: c.Server, Pin: c.Pin, User: c.User, Pass: c.Pass, Target: c.Target, UDPTarget: c.UDPTarget}
 		data, _ := json.MarshalIndent(&cfg, "", "  ")
 		out[c.Name] = data
 	}

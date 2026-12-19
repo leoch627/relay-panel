@@ -624,7 +624,7 @@ func (s *Slave) features() []string {
 	if s.tunnelMgr == nil || (s.tunnelFP == "" && !s.run.DryRun) {
 		return []string{}
 	}
-	return []string{nodeFeatureTLSTunnel}
+	return []string{nodeFeatureTLSTunnel, nodeFeatureTLSTunnelUDP}
 }
 
 func (s *Slave) upgradeError() string {

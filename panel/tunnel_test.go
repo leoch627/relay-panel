@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -479,10 +480,11 @@ func TestTunnelRuleValidationAndDelivery(t *testing.T) {
 	if w := testCall(t, mux, "PUT", "/api/nodes/"+strconv.FormatInt(exit.ID, 10), map[string]any{"address": "jp.example.com", "tunnel_port": 8443}); w.Code != 200 {
 		t.Fatalf("set tunnel port: %d %s", w.Code, w.Body.String())
 	}
+	// 节点没上报 tls_tunnel_udp（旧版客户端）时，隧道规则不能开 UDP。
 	bad := dto
 	bad.EnableUDP = true
 	if w := testCall(t, mux, "POST", "/api/rules", bad); w.Code != 400 || !strings.Contains(w.Body.String(), "UDP") {
-		t.Fatalf("udp accepted: %d %s", w.Code, w.Body.String())
+		t.Fatalf("udp accepted on old nodes: %d %s", w.Code, w.Body.String())
 	}
 	bad = dto
 	bad.TunnelExitID = entry.ID
@@ -733,5 +735,188 @@ func TestTunnelUnitTemplate(t *testing.T) {
 	u := tunnelUnitFor("/usr/local/bin/relay panel", "/etc/relay-panel/tunnel")
 	if !strings.Contains(u, `ExecStart="/usr/local/bin/relay panel" -tunnel "/etc/relay-panel/tunnel/%i.json"`) {
 		t.Fatalf("unit:\n%s", u)
+	}
+}
+
+// ---------- UDP over 隧道 ----------
+
+func udpEchoLanding(t *testing.T) net.PacketConn {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pc.Close() })
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = pc.WriteTo(append([]byte("echo:"), buf[:n]...), addr)
+		}
+	}()
+	return pc
+}
+
+// udpClient 起一个同时转发 TCP 和 UDP 的隧道客户端。
+func (h *tunnelHarness) udpClient(user, pass, tcpTarget, udpTarget string) string {
+	h.t.Helper()
+	listen := "127.0.0.1:" + strconv.Itoa(freePort(h.t))
+	path := filepath.Join(h.dir, "u-"+strconv.Itoa(freePort(h.t))+".json")
+	writeJSONFile(h.t, path, tunnelConfig{Role: "client", Listen: listen, Server: "127.0.0.1:" + strconv.Itoa(h.srvPort), Pin: h.pin, User: user, Pass: pass, Target: tcpTarget, UDPTarget: udpTarget})
+	go func() { _ = RunTunnel(h.ctx, path) }()
+	if tcpTarget != "" {
+		waitListening(h.t, listen)
+	} else {
+		time.Sleep(200 * time.Millisecond)
+	}
+	return listen
+}
+
+func udpRoundTrip(t *testing.T, addr string, msgs ...string) error {
+	t.Helper()
+	c, err := net.Dial("udp", addr)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	buf := make([]byte, 65535)
+	for _, m := range msgs {
+		if _, err := c.Write([]byte(m)); err != nil {
+			return err
+		}
+		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		n, err := c.Read(buf)
+		if err != nil {
+			return err
+		}
+		if string(buf[:n]) != "echo:"+m {
+			return fmt.Errorf("got %q", buf[:n])
+		}
+	}
+	return nil
+}
+
+func TestTunnelUDPAndTCPOnSamePort(t *testing.T) {
+	landing := udpEchoLanding(t)
+	h := newTunnelHarness(t, func(tcp string) []tunnelUser {
+		return []tunnelUser{{User: "u", Pass: "p", Target: tcp, UDPTarget: landing.LocalAddr().String()}}
+	})
+	listen := h.udpClient("u", "p", h.landing.Addr().String(), landing.LocalAddr().String())
+	big := strings.Repeat("x", 1400)
+	if err := udpRoundTrip(t, listen, "one", "two", big); err != nil {
+		t.Fatal(err)
+	}
+	// 两个来源各自一条会话，互不串包
+	if err := udpRoundTrip(t, listen, "other"); err != nil {
+		t.Fatal(err)
+	}
+	// 同一本地端口上的 TCP 照常可用
+	c, err := net.Dial("tcp", listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_, _ = c.Write([]byte("tcp"))
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	got := make([]byte, 3)
+	if _, err := io.ReadFull(c, got); err != nil || string(got) != "tcp" {
+		t.Fatalf("tcp got %q %v", got, err)
+	}
+}
+
+func TestTunnelUDPOnlyAndTargetEnforced(t *testing.T) {
+	landing := udpEchoLanding(t)
+	other := udpEchoLanding(t)
+	h := newTunnelHarness(t, func(tcp string) []tunnelUser {
+		return []tunnelUser{
+			{User: "udp", Pass: "p", UDPTarget: landing.LocalAddr().String()},
+			{User: "tcp", Pass: "p", Target: tcp},
+		}
+	})
+	if err := udpRoundTrip(t, h.udpClient("udp", "p", "", landing.LocalAddr().String()), "hi"); err != nil {
+		t.Fatalf("udp-only: %v", err)
+	}
+	// 凭据只放行自己的 UDP 落地：换目标、只有 TCP 授权、密码错误都收不到回包
+	for name, listen := range map[string]string{
+		"other target": h.udpClient("udp", "p", "", other.LocalAddr().String()),
+		"tcp-only":     h.udpClient("tcp", "p", "", landing.LocalAddr().String()),
+		"bad password": h.udpClient("udp", "x", "", landing.LocalAddr().String()),
+	} {
+		if err := udpRoundTrip(t, listen, "hi"); err == nil {
+			t.Fatalf("%s: datagram got through", name)
+		}
+	}
+}
+
+func TestRelayUDPConnectWireFormatMatchesGost(t *testing.T) {
+	b, err := marshalConnectNet("u", "p", "1.2.3.4:53", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b[1] != relayCmdConnect|relayFlagUDP {
+		t.Fatalf("cmd %#x", b[1])
+	}
+	req, err := readRelayRequest(bytes.NewReader(b))
+	if err != nil || req.Network != relayNetworkUDP || req.Host != "1.2.3.4" || req.Port != 53 {
+		t.Fatalf("%+v %v", req, err)
+	}
+	var buf bytes.Buffer
+	if err := writeUDPFrame(&buf, []byte("abc")); err != nil || !bytes.Equal(buf.Bytes(), []byte{0, 3, 'a', 'b', 'c'}) {
+		t.Fatalf("frame %v %v", buf.Bytes(), err)
+	}
+}
+
+func TestTunnelUDPRuleDelivery(t *testing.T) {
+	a, mux, entry, exit := setupTunnelNodes(t)
+	for _, n := range []*Node{entry, exit} {
+		body := map[string]any{"features": []string{nodeFeatureTLSTunnel, nodeFeatureTLSTunnelUDP}, "tunnel_fingerprint": strings.Repeat("b", 64)}
+		if w := testNodeCall(t, mux, n.Key, "/api/node/report", body); w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
+	}
+	if w := testCall(t, mux, "PUT", "/api/nodes/"+strconv.FormatInt(exit.ID, 10), map[string]any{"address": "jp.example.com", "tunnel_port": 8443}); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	dto := tunnelDTO("tu", entry.ID, exit.ID, 20001)
+	dto.EnableUDP, dto.RemoteUDPPort = true, 8443
+	if w := testCall(t, mux, "POST", "/api/rules", dto); w.Code != 200 {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	rule := a.store.GetRule("tu")
+	var pe pullResponse
+	_ = json.Unmarshal(testNodeCall(t, mux, entry.Key, "/api/node/pull", nil).Body.Bytes(), &pe)
+	lp := strconv.Itoa(rule.TunnelLocalPort)
+	for _, want := range []string{"\nREMOTE_UDP_PORT=" + lp + "\n", "\nENABLE_UDP=1\n"} {
+		if !strings.Contains(pe.Rules[0].Env, want) {
+			t.Fatalf("env missing %q:\n%s", want, pe.Rules[0].Env)
+		}
+	}
+	if c := pe.Tunnel.Clients[0]; c.Target != "203.0.113.9:443" || c.UDPTarget != "203.0.113.9:8443" {
+		t.Fatalf("client %+v", c)
+	}
+	var px pullResponse
+	_ = json.Unmarshal(testNodeCall(t, mux, exit.Key, "/api/node/pull", nil).Body.Bytes(), &px)
+	if u := px.Tunnel.Server.Users[0]; u.Target != "203.0.113.9:443" || u.UDPTarget != "203.0.113.9:8443" {
+		t.Fatalf("server user %+v", u)
+	}
+	// UDP-only 隧道规则：TCP 落地为空，出口不放行 TCP
+	dto2 := tunnelDTO("uo", entry.ID, exit.ID, 20002)
+	dto2.EnableTCP, dto2.EnableUDP, dto2.RemoteUDPPort, dto2.ProxyProtocol = false, true, 53, 0
+	if w := testCall(t, mux, "POST", "/api/rules", dto2); w.Code != 200 {
+		t.Fatalf("udp-only: %d %s", w.Code, w.Body.String())
+	}
+	_ = json.Unmarshal(testNodeCall(t, mux, exit.Key, "/api/node/pull", nil).Body.Bytes(), &px)
+	for _, u := range px.Tunnel.Server.Users {
+		if u.User == "uo" && (u.Target != "" || u.UDPTarget != "203.0.113.9:53") {
+			t.Fatalf("udp-only user %+v", u)
+		}
+	}
+	// 其他规则的 UDP 监听不能占用隧道回环端口
+	clash := ruleDTO{Tag: "clash", ListenIP: "0.0.0.0", ListenPort: rule.TunnelLocalPort, RemoteHost: "1.1.1.1", RemoteUDPPort: 53, EnableUDP: true, NodeID: entry.ID}
+	if w := testCall(t, mux, "POST", "/api/rules", clash); w.Code == 200 {
+		t.Fatal("udp listener on tunnel loopback port accepted")
 	}
 }

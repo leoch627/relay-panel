@@ -39,9 +39,10 @@ const (
 
 // tunnelUser 是出口节点允许的一条隧道：凭据只能连到对应规则的落地地址。
 type tunnelUser struct {
-	User   string `json:"user"`
-	Pass   string `json:"pass"`
-	Target string `json:"target"` // host:port
+	User      string `json:"user"`
+	Pass      string `json:"pass"`
+	Target    string `json:"target"`               // TCP 落地 host:port，空表示不允许 TCP
+	UDPTarget string `json:"udp_target,omitempty"` // UDP 落地 host:port，空表示不允许 UDP
 }
 
 // tunnelConfig 是隧道进程的配置文件内容，由被控代理按主控下发写入。
@@ -49,12 +50,13 @@ type tunnelConfig struct {
 	Role string `json:"role"` // client | server
 
 	// client
-	Listen string `json:"listen,omitempty"` // 127.0.0.1:<本地端口>
-	Server string `json:"server,omitempty"` // 出口 host:port
-	Pin    string `json:"pin,omitempty"`    // 出口证书 SHA256（叶子证书 DER）
-	User   string `json:"user,omitempty"`
-	Pass   string `json:"pass,omitempty"`
-	Target string `json:"target,omitempty"` // 落地 host:port
+	Listen    string `json:"listen,omitempty"` // 127.0.0.1:<本地端口>
+	Server    string `json:"server,omitempty"` // 出口 host:port
+	Pin       string `json:"pin,omitempty"`    // 出口证书 SHA256（叶子证书 DER）
+	User      string `json:"user,omitempty"`
+	Pass      string `json:"pass,omitempty"`
+	Target    string `json:"target,omitempty"`     // TCP 落地 host:port，空表示不监听 TCP
+	UDPTarget string `json:"udp_target,omitempty"` // UDP 落地 host:port，空表示不监听 UDP
 
 	// server
 	Port   int          `json:"port,omitempty"`
@@ -127,19 +129,50 @@ func runTunnelClient(ctx context.Context, cfg *tunnelConfig) error {
 	if cfg.Pin == "" {
 		return errors.New("还没有出口证书指纹：出口节点需要先上线一次")
 	}
-	if _, ok := normalizeTarget(cfg.Target); !ok {
-		return fmt.Errorf("落地地址不合法: %q", cfg.Target)
+	if cfg.Target == "" && cfg.UDPTarget == "" {
+		return errors.New("没有落地地址")
 	}
-	ln, err := net.Listen("tcp", cfg.Listen)
-	if err != nil {
-		return err
+	for _, t := range []string{cfg.Target, cfg.UDPTarget} {
+		if _, ok := normalizeTarget(t); t != "" && !ok {
+			return fmt.Errorf("落地地址不合法: %q", t)
+		}
 	}
-	log.Printf("[tunnel] 客户端 %s → %s（落地 %s）", cfg.Listen, cfg.Server, cfg.Target)
-	go func() { <-ctx.Done(); ln.Close() }()
 	tlsCfg := pinnedTLSConfig(cfg.Pin)
 	if host, _, err := net.SplitHostPort(cfg.Server); err == nil && net.ParseIP(host) == nil {
 		tlsCfg.ServerName = host
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errc := make(chan error, 2)
+	if cfg.UDPTarget != "" {
+		pc, err := net.ListenPacket("udp", cfg.Listen)
+		if err != nil {
+			return err
+		}
+		go func() { <-ctx.Done(); pc.Close() }()
+		go func() { errc <- runTunnelClientUDP(ctx, pc, cfg, tlsCfg) }()
+	}
+	if cfg.Target != "" {
+		ln, err := net.Listen("tcp", cfg.Listen)
+		if err != nil {
+			return err
+		}
+		go func() { <-ctx.Done(); ln.Close() }()
+		go func() { errc <- runTunnelClientTCP(ctx, ln, cfg, tlsCfg) }()
+	}
+	log.Printf("[tunnel] 客户端 %s → %s（TCP 落地 %q，UDP 落地 %q）", cfg.Listen, cfg.Server, cfg.Target, cfg.UDPTarget)
+	select {
+	case err := <-errc:
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+func runTunnelClientTCP(ctx context.Context, ln net.Listener, cfg *tunnelConfig, tlsCfg *tls.Config) error {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
@@ -206,19 +239,38 @@ type tunnelServer struct {
 func (s *tunnelServer) setUsers(list []tunnelUser) {
 	m := make(map[string]tunnelUser, len(list))
 	for _, u := range list {
-		if t, ok := normalizeTarget(u.Target); ok && u.User != "" && u.Pass != "" {
-			u.Target = t
-			m[u.User] = u
+		if u.User == "" || u.Pass == "" {
+			continue
 		}
+		tcp, tcpOK := normalizeTarget(u.Target)
+		udp, udpOK := normalizeTarget(u.UDPTarget)
+		if !tcpOK {
+			tcp = ""
+		}
+		if !udpOK {
+			udp = ""
+		}
+		if tcp == "" && udp == "" {
+			continue
+		}
+		u.Target, u.UDPTarget = tcp, udp
+		m[u.User] = u
 	}
 	s.users.Store(&m)
 }
 
 // authorize 校验凭据与目标；目标必须正好是这条规则的落地地址，出口不能被拿来当开放代理。
-func (s *tunnelServer) authorize(req *relayRequest) (string, byte) {
-	if req.Cmd&relayCmdMask != relayCmdConnect || req.Cmd&relayFlagUDP != 0 || req.Network != relayNetworkTCP {
-		return "", relayStatusBadRequest
+// 返回的 udp 表示这是 UDP over TCP 请求（gost 设置 FUDP 命令位，新版还带网络特性 UDP）。
+func (s *tunnelServer) authorize(req *relayRequest) (target string, udp bool, status byte) {
+	udp = req.Cmd&relayFlagUDP != 0 || req.Network == relayNetworkUDP
+	if req.Cmd&relayCmdMask != relayCmdConnect || (req.Network != relayNetworkTCP && req.Network != relayNetworkUDP) {
+		return "", udp, relayStatusBadRequest
 	}
+	target, status = s.authorizeTarget(req, udp)
+	return target, udp, status
+}
+
+func (s *tunnelServer) authorizeTarget(req *relayRequest, udp bool) (string, byte) {
 	if !req.HasAuth || !req.HasAddr {
 		return "", relayStatusUnauthorized
 	}
@@ -227,8 +279,12 @@ func (s *tunnelServer) authorize(req *relayRequest) (string, byte) {
 	if !ok || subtle.ConstantTimeCompare([]byte(u.Pass), []byte(req.Pass)) != 1 {
 		return "", relayStatusUnauthorized
 	}
+	allowed := u.Target
+	if udp {
+		allowed = u.UDPTarget
+	}
 	target, ok := normalizeTarget(net.JoinHostPort(req.Host, strconv.Itoa(int(req.Port))))
-	if !ok || target != u.Target {
+	if !ok || allowed == "" || target != allowed {
 		return "", relayStatusForbidden
 	}
 	return target, relayStatusOK
@@ -245,10 +301,14 @@ func (s *tunnelServer) handle(ctx context.Context, c net.Conn) {
 	if err != nil {
 		return
 	}
-	target, status := s.authorize(req)
+	target, udp, status := s.authorize(req)
 	if status != relayStatusOK {
 		log.Printf("[tunnel] 拒绝 %s（用户 %q，状态 %d）", c.RemoteAddr(), req.User, status)
 		_ = writeRelayResponse(tc, status)
+		return
+	}
+	if udp {
+		s.handleUDP(ctx, tc, req.User, target)
 		return
 	}
 	dst, err := (&net.Dialer{Timeout: tunnelDialTimeout, KeepAlive: 30 * time.Second}).DialContext(ctx, "tcp", target)
