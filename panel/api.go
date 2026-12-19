@@ -319,7 +319,8 @@ func (a *API) checkTunnel(req *ruleDTO) string {
 		if !nodeHasFeature(exit, nodeFeatureTLSTunnelUDP) {
 			return "出口节点 " + exit.Name + " 的客户端版本不支持经隧道转发 UDP，请先升级节点或关闭 UDP"
 		}
-		if entry != nil && entry.ReportJSON != "" && !nodeHasFeature(entry, nodeFeatureTLSTunnelUDP) {
+		// 中转节点必须已上报支持：新登记、还没上线的节点可能装的是旧版客户端
+		if entry == nil || !nodeHasFeature(entry, nodeFeatureTLSTunnelUDP) {
 			return "中转节点 " + entry.Name + " 的客户端版本不支持经隧道转发 UDP，请先升级节点或关闭 UDP"
 		}
 	}

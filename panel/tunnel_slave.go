@@ -193,7 +193,8 @@ func (s *Slave) reconcileTunnels(t *nodeTunnelPayload, st *slaveState) bool {
 		h := tunnelHash(data)
 		path := filepath.Join(dir, name+".json")
 		applied, known := st.Tunnels[name]
-		if known && applied == h {
+		staleServer := name == tunnelServerName && known && applied != "" && st.TunnelServerVersion != panelVersion
+		if known && applied == h && !staleServer {
 			if _, err := os.Stat(path); err == nil || s.run.DryRun {
 				continue
 			}
@@ -203,7 +204,7 @@ func (s *Slave) reconcileTunnels(t *nodeTunnelPayload, st *slaveState) bool {
 			if old, err := loadTunnelConfig(path); err == nil {
 				var next tunnelConfig
 				_ = json.Unmarshal(data, &next)
-				restart = old.Port != next.Port || old.CertFP != next.CertFP || s.tunnelMgr.Status(name).Active != "active"
+				restart = staleServer || old.Port != next.Port || old.CertFP != next.CertFP || s.tunnelMgr.Status(name).Active != "active"
 			}
 		}
 		if !s.run.DryRun {
@@ -222,6 +223,9 @@ func (s *Slave) reconcileTunnels(t *nodeTunnelPayload, st *slaveState) bool {
 				log.Printf("[slave] 启动隧道 %s 失败: %v", name, err)
 				continue
 			}
+		}
+		if name == tunnelServerName && restart {
+			st.TunnelServerVersion = panelVersion
 		}
 		st.Tunnels[name] = h
 		changed = true

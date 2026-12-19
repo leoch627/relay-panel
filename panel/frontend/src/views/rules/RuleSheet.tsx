@@ -161,7 +161,6 @@ export function RuleSheet({ open, mode, rule, nodes, rules, onClose, onSaved }: 
       else if (!exit || f.tunnel_exit_id === f.node_id) e.tunnel_exit_id = "请选择另一个节点作为出口";
       else if (!exit.tunnel_port || !exit.address) e.tunnel_exit_id = `出口节点 ${exit.name} 还没设置入口地址和隧道端口（节点页编辑）`;
       else if (!exit.tunnel_ready) e.tunnel_exit_id = `出口节点 ${exit.name} 还没上报隧道证书，请确认它已升级并在线`;
-      if (f.enable_udp) e.enable_tcp = "TLS 隧道只转发 TCP，请关闭 UDP";
     }
     if (f.proxy_protocol !== "0" && f.enable_tcp && nodeLacksProxyProtocol(nodes.find((n) => String(n.id) === f.node_id))) {
       e.proxy_protocol = "该节点的 tcp_pool 内核不支持 PROXY protocol，请先升级节点";

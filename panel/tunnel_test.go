@@ -920,3 +920,119 @@ func TestTunnelUDPRuleDelivery(t *testing.T) {
 		t.Fatal("udp listener on tunnel loopback port accepted")
 	}
 }
+
+func TestSlaveRestartsExitStartedByOlderAgent(t *testing.T) {
+	// systemd 出口进程独立于代理：代理升级后出口仍跑旧程序，必须重启一次才能处理 UDP。
+	s, st, _ := newSlaveTest(t)
+	tm := &slaveTestRunner{running: map[string]bool{}}
+	s.tunnelMgr = tm
+	s.tunnelFP = strings.Repeat("d", 64)
+	payload := &nodeTunnelPayload{Server: &tunnelServerPayload{Port: 8443, Users: []tunnelUser{{User: "b", Pass: "pb", Target: "5.6.7.8:443"}}}}
+	s.reconcileTunnels(payload, st)
+	if st.TunnelServerVersion != panelVersion {
+		t.Fatalf("version %q", st.TunnelServerVersion)
+	}
+	st.TunnelServerVersion = "relay-panel 1.3.0" // 模拟旧代理启动的出口
+	starts := tm.starts
+	payload.Server.Users[0].UDPTarget = "5.6.7.8:443"
+	s.reconcileTunnels(payload, st)
+	if tm.starts != starts+1 || st.TunnelServerVersion != panelVersion {
+		t.Fatalf("stale exit not restarted: %d %q", tm.starts-starts, st.TunnelServerVersion)
+	}
+	// 之后的普通改动照旧热加载
+	payload.Server.Users = append(payload.Server.Users, tunnelUser{User: "c", Pass: "pc", Target: "9.9.9.9:443"})
+	s.reconcileTunnels(payload, st)
+	if tm.starts != starts+1 {
+		t.Fatal("hot reload restarted the exit")
+	}
+	// 配置不变但版本旧也要重启
+	st.TunnelServerVersion = "old"
+	s.reconcileTunnels(payload, st)
+	if tm.starts != starts+2 {
+		t.Fatal("unchanged config with stale version not restarted")
+	}
+}
+
+func TestTunnelUDPRequiresReportedEntry(t *testing.T) {
+	a, mux, _, exit := setupTunnelNodes(t)
+	body := map[string]any{"features": []string{nodeFeatureTLSTunnel, nodeFeatureTLSTunnelUDP}, "tunnel_fingerprint": strings.Repeat("b", 64)}
+	if w := testNodeCall(t, mux, exit.Key, "/api/node/report", body); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	if w := testCall(t, mux, "PUT", "/api/nodes/"+strconv.FormatInt(exit.ID, 10), map[string]any{"address": "jp.example.com", "tunnel_port": 8443}); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	fresh, err := a.store.CreateNode("new-relay") // 还没上线过
+	if err != nil {
+		t.Fatal(err)
+	}
+	dto := tunnelDTO("nu", fresh.ID, exit.ID, 20001)
+	dto.EnableUDP = true
+	if w := testCall(t, mux, "POST", "/api/rules", dto); w.Code != 400 || !strings.Contains(w.Body.String(), "UDP") {
+		t.Fatalf("UDP tunnel on unreported relay accepted: %d %s", w.Code, w.Body.String())
+	}
+	dto.EnableUDP = false
+	if w := testCall(t, mux, "POST", "/api/rules", dto); w.Code != 200 {
+		t.Fatalf("TCP-only tunnel on unreported relay: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestTunnelUDPStalledSessionDoesNotBlockOthers(t *testing.T) {
+	// 出口不读数据的“黑洞”：一个会话写满后，另一个来源的数据报仍能发出（到达出口）。
+	pin, srvAddr, accepted := blackholeTLS(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &tunnelConfig{Role: "client", Server: srvAddr, Pin: pin, User: "u", Pass: "p", UDPTarget: "192.0.2.1:53"}
+	go func() { _ = runTunnelClientUDP(ctx, pc, cfg, pinnedTLSConfig(pin)) }()
+	bulk, _ := net.Dial("udp", pc.LocalAddr().String())
+	defer bulk.Close()
+	big := make([]byte, 60000)
+	for i := 0; i < 500; i++ { // 远超 TLS 发送缓冲
+		_, _ = bulk.Write(big)
+	}
+	<-accepted
+	other, _ := net.Dial("udp", pc.LocalAddr().String())
+	defer other.Close()
+	_, _ = other.Write([]byte("dns"))
+	select {
+	case <-accepted: // 第二个来源建立了自己的隧道连接
+	case <-time.After(5 * time.Second):
+		t.Fatal("second source blocked by stalled session")
+	}
+}
+
+// blackholeTLS 起一个 TLS 服务端：完成握手后不再读取任何数据。
+func blackholeTLS(t *testing.T) (pin, addr string, accepted chan struct{}) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg, err := GenerateSelfSigned(filepath.Join(dir, "c.crt"), filepath.Join(dir, "c.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := tls.LoadX509KeyPair(filepath.Join(dir, "c.crt"), filepath.Join(dir, "c.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	accepted = make(chan struct{}, 8)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.(*tls.Conn).Handshake()
+			accepted <- struct{}{}
+			t.Cleanup(func() { c.Close() })
+		}
+	}()
+	return cfg.Fingerprint, ln.Addr().String(), accepted
+}

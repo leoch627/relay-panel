@@ -52,12 +52,18 @@ func readUDPFrame(r io.Reader, b []byte) (int, error) {
 
 // ---------- 中转端 ----------
 
+// udpClientSession 是一个来源地址的会话。监听循环只把数据报非阻塞地放进 out，
+// 由会话自己的写协程发到隧道：某条隧道拥塞时只丢它自己的包，不会卡住其他来源。
 type udpClientSession struct {
-	mu    sync.Mutex
-	conn  *tls.Conn // 隧道建好前为 nil
-	queue [][]byte
-	last  atomic.Int64
+	out  chan []byte
+	done chan struct{}
+	once sync.Once
+	last atomic.Int64
 }
+
+func (s *udpClientSession) close() { s.once.Do(func() { close(s.done) }) }
+
+const tunnelUDPWriteTimeout = 10 * time.Second
 
 func runTunnelClientUDP(ctx context.Context, pc net.PacketConn, cfg *tunnelConfig, tlsCfg *tls.Config) error {
 	var mu sync.Mutex
@@ -65,11 +71,7 @@ func runTunnelClientUDP(ctx context.Context, pc net.PacketConn, cfg *tunnelConfi
 	defer func() {
 		mu.Lock()
 		for k, s := range sessions {
-			s.mu.Lock()
-			if s.conn != nil {
-				s.conn.Close()
-			}
-			s.mu.Unlock()
+			s.close()
 			delete(sessions, k)
 		}
 		mu.Unlock()
@@ -86,11 +88,7 @@ func runTunnelClientUDP(ctx context.Context, pc net.PacketConn, cfg *tunnelConfi
 			mu.Lock()
 			for k, s := range sessions {
 				if time.Since(time.Unix(0, s.last.Load())) > tunnelUDPIdle {
-					s.mu.Lock()
-					if s.conn != nil {
-						s.conn.Close()
-					}
-					s.mu.Unlock()
+					s.close()
 					delete(sessions, k)
 				}
 			}
@@ -110,10 +108,8 @@ func runTunnelClientUDP(ctx context.Context, pc net.PacketConn, cfg *tunnelConfi
 		mu.Lock()
 		s := sessions[key]
 		if s == nil {
-			s = &udpClientSession{queue: [][]byte{append([]byte(nil), buf[:n]...)}}
-			s.last.Store(time.Now().UnixNano())
+			s = &udpClientSession{out: make(chan []byte, tunnelUDPQueueMax), done: make(chan struct{})}
 			sessions[key] = s
-			mu.Unlock()
 			go udpClientSessionRun(ctx, pc, addr, s, cfg, tlsCfg, func() {
 				mu.Lock()
 				if sessions[key] == s {
@@ -121,28 +117,19 @@ func runTunnelClientUDP(ctx context.Context, pc net.PacketConn, cfg *tunnelConfi
 				}
 				mu.Unlock()
 			})
-			continue
 		}
 		mu.Unlock()
 		s.last.Store(time.Now().UnixNano())
-		s.mu.Lock()
-		if s.conn == nil {
-			if len(s.queue) < tunnelUDPQueueMax {
-				s.queue = append(s.queue, append([]byte(nil), buf[:n]...))
-			}
-			s.mu.Unlock()
-			continue
-		}
-		err = writeUDPFrame(s.conn, buf[:n])
-		s.mu.Unlock()
-		if err != nil {
-			s.conn.Close()
+		select {
+		case s.out <- append([]byte(nil), buf[:n]...):
+		default: // 该会话的隧道发不动，丢弃（UDP 语义）
 		}
 	}
 }
 
 func udpClientSessionRun(ctx context.Context, pc net.PacketConn, addr net.Addr, s *udpClientSession, cfg *tunnelConfig, tlsCfg *tls.Config, remove func()) {
 	defer remove()
+	defer s.close()
 	d := &tls.Dialer{NetDialer: &net.Dialer{Timeout: tunnelDialTimeout, KeepAlive: 30 * time.Second}, Config: tlsCfg}
 	dctx, cancel := context.WithTimeout(ctx, tunnelDialTimeout)
 	rc, err := d.DialContext(dctx, "tcp", cfg.Server)
@@ -158,22 +145,42 @@ func udpClientSessionRun(ctx context.Context, pc net.PacketConn, addr net.Addr, 
 		log.Printf("[tunnel] %v", err)
 		return
 	}
-	// 请求和排队的数据报一起发出；之后主循环直接写，写锁保证帧不交错
-	s.mu.Lock()
-	out := append([]byte(nil), req...)
-	for _, d := range s.queue {
-		out = binary.BigEndian.AppendUint16(out, uint16(len(d)))
-		out = append(out, d...)
-	}
-	s.queue = nil
-	_, err = conn.Write(out)
-	if err == nil {
-		s.conn = conn
-	}
-	s.mu.Unlock()
-	if err != nil {
-		return
-	}
+	go func() { // 会话结束（空闲回收、监听关闭）时断开隧道，结束下面的读
+		select {
+		case <-s.done:
+		case <-ctx.Done():
+		}
+		conn.Close()
+	}()
+	go func() { // 唯一的写协程：请求随第一批数据报发出，之后逐个写帧，带写超时
+		pending := req
+		for {
+			var d []byte
+			select {
+			case <-s.done:
+				return
+			case d = <-s.out:
+			}
+			frame := binary.BigEndian.AppendUint16(pending, uint16(len(d)))
+			frame = append(frame, d...)
+			pending = nil
+		drain: // 顺带合并已排队的数据报，减少 TLS 记录数
+			for len(frame) < 32<<10 {
+				select {
+				case d = <-s.out:
+					frame = binary.BigEndian.AppendUint16(frame, uint16(len(d)))
+					frame = append(frame, d...)
+				default:
+					break drain
+				}
+			}
+			_ = conn.SetWriteDeadline(time.Now().Add(tunnelUDPWriteTimeout))
+			if _, err := conn.Write(frame); err != nil {
+				s.close()
+				return
+			}
+		}
+	}()
 	// 官方 gost 服务端把响应和第一个回包一起发，这里先读响应再读帧
 	status, err := readRelayResponse(conn)
 	if err != nil {
@@ -231,6 +238,7 @@ func (s *tunnelServer) handleUDP(ctx context.Context, tc *tls.Conn, user, target
 				continue // 例如 ICMP 端口不可达，继续等
 			}
 			last.Store(time.Now().UnixNano())
+			_ = tc.SetWriteDeadline(time.Now().Add(tunnelUDPWriteTimeout))
 			if writeUDPFrame(tc, buf[:n]) != nil {
 				return
 			}

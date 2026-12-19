@@ -68,6 +68,9 @@ type slaveState struct {
 	Rules       []nodeRulePayload    `json:"rules,omitempty"` // last pull, also used for offline quota checks
 	KernelHash  string               `json:"kernel_hash,omitempty"`
 	Tunnels     map[string]string    `json:"tunnels,omitempty"` // 隧道名 -> 已应用配置的摘要
+	// TunnelServerVersion 是出口服务端进程上次启动时代理的版本。systemd 出口进程独立于代理，
+	// 代理升级后它仍跑旧程序（例如不支持 UDP），版本不同时重启一次换成新程序。
+	TunnelServerVersion string `json:"tunnel_server_version,omitempty"`
 }
 
 type quotaStop struct {
