@@ -15,8 +15,10 @@ import (
 // 面板启动后会用自己的规则重写 relays.conf 镜像，所以迁移必须保证原文件里的每条规则都有去处：
 //   - 导入前先把原文件原样备份（relays.conf.pre-panel.bak），备份失败则整个迁移中止；
 //   - 因冲突或其他原因没导进去的规则写进 relays.conf.unimported.json，
-//     格式与面板“导入 JSON”一致，改好端口或标签后可直接粘贴导入；
-//   - 缺关键字段、无法解析成规则的分节在日志与清单里列出名字，内容在备份里。
+//     格式与面板“导入 JSON”一致，按原因改好后可直接粘贴导入；
+//     监听地址是主机名等面板导入不接受的写法，会在原因里写明要改什么；
+//   - 缺关键字段、无法解析成规则的分节在日志与清单里列出名字，内容在备份里；
+//   - 演练模式同样写备份和清单（导入结果会进状态文件，下次正式启动不会再迁移）。
 
 const (
 	relaysBackupSuffix     = ".pre-panel.bak"
@@ -41,9 +43,10 @@ type relaysMigration struct {
 }
 
 // migrateRelays 在面板还没有任何规则时导入 path 指向的 relays.conf。
-// writeFiles 为 false（演练模式）时不写备份和清单，只导入并记录结果。
+// 演练模式也照常写备份和清单：导入的规则会存进状态文件，之后正式启动不会再迁移，
+// 那时再重写 relays.conf 就必须已有备份。
 // 返回错误表示原文件没能备份，此时不导入任何规则，调用方不应再改写 relays.conf。
-func migrateRelays(store *Store, path string, writeFiles bool, now time.Time) (*relaysMigration, error) {
+func migrateRelays(store *Store, path string, now time.Time) (*relaysMigration, error) {
 	m := &relaysMigration{}
 	if len(store.ListRules(0, true)) > 0 {
 		return m, nil
@@ -59,13 +62,11 @@ func migrateRelays(store *Store, path string, writeFiles bool, now time.Time) (*
 	m.Ran = true
 	m.Incomplete = incomplete
 
-	if writeFiles {
-		bak, err := backupRelays(path, data, now)
-		if err != nil {
-			return m, fmt.Errorf("备份 %s 失败: %v", path, err)
-		}
-		m.BackupPath = bak
+	bak, err := backupRelays(path, data, now)
+	if err != nil {
+		return m, fmt.Errorf("备份 %s 失败: %v", path, err)
 	}
+	m.BackupPath = bak
 
 	var owner int64
 	if users := store.ListUsers(); len(users) > 0 {
@@ -90,10 +91,13 @@ func migrateRelays(store *Store, path string, writeFiles bool, now time.Time) (*
 		if err == ErrDuplicate {
 			reason = "relays.conf 里有同名分节，已导入前一个"
 		}
+		for _, h := range importHints(r) {
+			reason += "；" + h
+		}
 		m.Unimported = append(m.Unimported, unimportedRule{Rule: legacyRuleDTO(r), Reason: reason})
 	}
 
-	if writeFiles && (len(m.Unimported) > 0 || len(m.Incomplete) > 0) {
+	if len(m.Unimported) > 0 || len(m.Incomplete) > 0 {
 		up := path + relaysUnimportedSuffix
 		if err := writeUnimported(up, m, now); err != nil {
 			m.UnimportedErr = err
@@ -118,6 +122,19 @@ func backupRelays(path string, data []byte, now time.Time) (string, error) {
 	return bak, nil
 }
 
+// importHints 列出这条旧规则还过不了面板“导入 JSON”校验的地方。
+// 原版 relay CLI 允许监听地址写主机名，面板只接受 IP，不替用户选解析结果。
+func importHints(r *Rule) []string {
+	var hints []string
+	if !validLocalIP(r.ListenIP) {
+		hints = append(hints, fmt.Sprintf("监听地址 %s 不是 IP，导入前还要把 listen_ip 改成 IP 地址", r.ListenIP))
+	}
+	if net.ParseIP(r.RemoteHost) == nil && !remoteHostRe.MatchString(r.RemoteHost) {
+		hints = append(hints, fmt.Sprintf("远端地址 %s 不合法，导入前还要改 remote_host", r.RemoteHost))
+	}
+	return hints
+}
+
 func legacyRuleDTO(r *Rule) ruleDTO {
 	return ruleDTO{
 		Tag: r.Tag, ListenIP: r.ListenIP, ListenPort: r.ListenPort, RemoteHost: r.RemoteHost,
@@ -137,7 +154,7 @@ func writeUnimported(path string, m *relaysMigration, now time.Time) error {
 		Reasons    []map[string]string `json:"reasons"`
 		Incomplete []string            `json:"incomplete_sections,omitempty"`
 	}{
-		Note:       "首次启动从 relays.conf 迁移时这些规则没有导入，面板不管理它们（迁移前已在运行的实例不会被面板停掉）。改好监听端口或标签后，可把整个文件粘贴到规则页的“导入 JSON”。incomplete_sections 是缺字段的分节，原文在备份文件里。",
+		Note:       "首次启动从 relays.conf 迁移时这些规则没有导入，面板不管理它们（迁移前已在运行的实例不会被面板停掉）。按 reasons 改好监听端口、标签或地址后，可把整个文件粘贴到规则页的“导入 JSON”。incomplete_sections 是缺字段的分节，原文在备份文件里。",
 		CreatedAt:  now.Format(time.RFC3339),
 		Backup:     m.BackupPath,
 		Rules:      []ruleDTO{},

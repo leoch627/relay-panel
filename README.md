@@ -74,7 +74,7 @@ npm run build                                      # 产物输出 panel/web/
 
 转发内核、systemd 模板与原版 `relay` CLI 保持兼容（`/etc/tcp_pool/relays.conf` 双向同步）。
 
-面板第一次启动、还没有任何规则时，会导入已有的 `relays.conf`。导入前原文件会原样备份为 `relays.conf.pre-panel.bak`（已存在则追加时间戳）；备份失败时面板不导入也不启动。因监听冲突、同名、标签不合法或缺字段没能导入的规则会在启动日志里逐条列出，并写入 `relays.conf.unimported.json`，改好端口或标签后可整份粘贴到规则页的“导入 JSON”。
+面板第一次启动、还没有任何规则时，会导入已有的 `relays.conf`。导入前原文件会原样备份为 `relays.conf.pre-panel.bak`（已存在则追加时间戳）；备份失败时面板不导入也不启动。因监听冲突、同名、标签不合法或缺字段没能导入的规则会在启动日志里逐条列出，并写入 `relays.conf.unimported.json`，按清单里的原因改好端口、标签或地址后，可整份粘贴到规则页的“导入 JSON”。演练模式（-dry-run）同样会写备份和清单。
 
 ## UDP 转发与限额
 
