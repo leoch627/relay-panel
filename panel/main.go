@@ -240,7 +240,7 @@ func main() {
 
 	// 老配置迁移：面板里还没有任何规则时，导入既有 relays.conf。
 	// 导入前先备份原文件；没导进去的规则另存一份，不随后面的镜像重写丢掉。
-	mig, err := migrateRelays(store, paths.RelaysConf, !*dryRun, time.Now())
+	mig, err := migrateRelays(store, paths.RelaysConf, time.Now())
 	if err != nil {
 		// 备份不了就不导入、不启动：继续启动会用面板镜像重写 relays.conf，原有规则就没了
 		log.Fatalf("%v；为避免覆盖原有转发规则，面板不启动。修复目录权限或磁盘空间后重启，或先把 %s 移到别处", err, paths.RelaysConf)

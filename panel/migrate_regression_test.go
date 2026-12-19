@@ -66,7 +66,7 @@ func migrateFixture(t *testing.T, conf string) (*Store, Paths) {
 func TestMigrationKeepsConflictingRules(t *testing.T) {
 	s, paths := migrateFixture(t, migrateConf)
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
-	m, err := migrateRelays(s, paths.RelaysConf, true, now)
+	m, err := migrateRelays(s, paths.RelaysConf, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestMigrationKeepsConflictingRules(t *testing.T) {
 func TestMigrationAllImportedLeavesNoUnimportedList(t *testing.T) {
 	conf := "[a]\nLOCAL_IP=0.0.0.0\nLOCAL_PORT=1000\nREMOTE_IP=1.2.3.4\nREMOTE_TCP_PORT=443\n"
 	s, paths := migrateFixture(t, conf)
-	m, err := migrateRelays(s, paths.RelaysConf, true, time.Now())
+	m, err := migrateRelays(s, paths.RelaysConf, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +165,7 @@ func TestMigrationAllImportedLeavesNoUnimportedList(t *testing.T) {
 func TestMigrationDuplicateTagIsKept(t *testing.T) {
 	conf := "[a]\nLOCAL_IP=0.0.0.0\nLOCAL_PORT=1000\nREMOTE_IP=1.2.3.4\nREMOTE_TCP_PORT=443\n\n[a]\nLOCAL_IP=0.0.0.0\nLOCAL_PORT=1001\nREMOTE_IP=9.9.9.9\nREMOTE_TCP_PORT=80\n"
 	s, paths := migrateFixture(t, conf)
-	m, err := migrateRelays(s, paths.RelaysConf, true, time.Now())
+	m, err := migrateRelays(s, paths.RelaysConf, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +181,7 @@ func TestMigrationDoesNotOverwriteEarlierBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
-	m, err := migrateRelays(s, paths.RelaysConf, true, now)
+	m, err := migrateRelays(s, paths.RelaysConf, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +212,7 @@ func TestMigrationAbortsWhenBackupFails(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stamp, "x"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := migrateRelays(s, paths.RelaysConf, true, time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC))
+	_, err := migrateRelays(s, paths.RelaysConf, time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC))
 	if err == nil {
 		t.Fatal("expected backup error")
 	}
@@ -229,7 +229,7 @@ func TestMigrationSkippedWhenPanelHasRules(t *testing.T) {
 	if err := s.UpsertRule(testRule("existing", 1)); err != nil {
 		t.Fatal(err)
 	}
-	m, err := migrateRelays(s, paths.RelaysConf, true, time.Now())
+	m, err := migrateRelays(s, paths.RelaysConf, time.Now())
 	if err != nil || m.Ran {
 		t.Fatalf("migration must not run: %+v %v", m, err)
 	}
@@ -238,17 +238,60 @@ func TestMigrationSkippedWhenPanelHasRules(t *testing.T) {
 	}
 }
 
-func TestMigrationDryRunWritesNoFiles(t *testing.T) {
+// 演练模式导入的规则会存进状态文件，之后正式启动不再迁移；备份必须在第一次就写好。
+func TestMigrationRehearsalThenNormalStartKeepsBackup(t *testing.T) {
 	s, paths := migrateFixture(t, migrateConf)
-	m, err := migrateRelays(s, paths.RelaysConf, false, time.Now())
+	m, err := migrateRelays(s, paths.RelaysConf, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(m.Imported) != 2 || len(m.Unimported) != 1 || m.BackupPath != "" || m.UnimportedPath != "" {
-		t.Fatalf("dry-run migration: %+v", m)
+	if m.BackupPath == "" || m.UnimportedPath == "" {
+		t.Fatalf("first start must write backup and list: %+v", m)
 	}
-	entries, _ := os.ReadDir(paths.ConfDir)
-	if len(entries) != 1 {
-		t.Fatalf("dry-run must not write files, got %d entries", len(entries))
+	// 同一状态文件重新加载（模拟之后的正式启动）：已有规则，不再迁移。
+	s2, err := LoadStore(s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := migrateRelays(s2, paths.RelaysConf, time.Now())
+	if err != nil || m2.Ran {
+		t.Fatalf("second start must not migrate again: %+v %v", m2, err)
+	}
+	if err := NewSystemdManager(&Runner{}, paths).SyncAll(s2.ListRules(0, true)); err != nil {
+		t.Fatal(err)
+	}
+	if bak, err := os.ReadFile(m.BackupPath); err != nil || string(bak) != migrateConf {
+		t.Fatalf("backup lost after normal start: %q %v", bak, err)
+	}
+	if data, err := os.ReadFile(m.UnimportedPath); err != nil || !strings.Contains(string(data), "web_v6") {
+		t.Fatalf("unimported list lost: %v", err)
+	}
+}
+
+// 原版 CLI 允许监听地址写主机名；清单里要写明导入前还得改成 IP。
+func TestMigrationHintsHostnameListenAddress(t *testing.T) {
+	conf := "[a]\nLOCAL_IP=::\nLOCAL_PORT=1000\nREMOTE_IP=1.2.3.4\nREMOTE_TCP_PORT=443\n\n[b]\nLOCAL_IP=localhost\nLOCAL_PORT=1000\nREMOTE_IP=1.2.3.4\nREMOTE_TCP_PORT=80\n"
+	s, paths := migrateFixture(t, conf)
+	m, err := migrateRelays(s, paths.RelaysConf, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Unimported) != 1 || m.Unimported[0].Rule.Tag != "b" {
+		t.Fatalf("unimported: %+v", m.Unimported)
+	}
+	reason := m.Unimported[0].Reason
+	if !strings.Contains(reason, "占用") || !strings.Contains(reason, "localhost") || !strings.Contains(reason, "listen_ip") {
+		t.Fatalf("reason must name both the conflict and the listen address: %q", reason)
+	}
+	// 只改端口仍过不了导入校验，改成 IP 后才行。
+	_, mux, _ := testAPI(t)
+	dto := m.Unimported[0].Rule
+	dto.ListenPort = 1001
+	if w := testCall(t, mux, "POST", "/api/rules/import", map[string]any{"rules": []ruleDTO{dto}}); !strings.Contains(w.Body.String(), `"imported":0`) {
+		t.Fatalf("hostname listen address should still be rejected: %s", w.Body.String())
+	}
+	dto.ListenIP = "127.0.0.1"
+	if w := testCall(t, mux, "POST", "/api/rules/import", map[string]any{"rules": []ruleDTO{dto}}); !strings.Contains(w.Body.String(), `"imported":1`) {
+		t.Fatalf("fixed entry should import: %s", w.Body.String())
 	}
 }
