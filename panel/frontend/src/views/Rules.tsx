@@ -75,7 +75,7 @@ function NodeCell({ rule, node }: { rule: Rule; node?: NodeInfo }) {
   );
 }
 
-function RouteCell({ rule, node }: { rule: Rule; node?: NodeInfo }) {
+function RouteCell({ rule, node, exitName }: { rule: Rule; node?: NodeInfo; exitName?: string }) {
   const wildcard = rule.listen_ip === "0.0.0.0" || rule.listen_ip === "::";
   const entry = ruleEntry(rule, node);
   return (
@@ -84,6 +84,14 @@ function RouteCell({ rule, node }: { rule: Rule; node?: NodeInfo }) {
         <button type="button" onClick={() => copyEntry(rule, node)} className="whitespace-nowrap rounded-md bg-muted px-1.5 py-0.5 text-foreground transition-colors hover:bg-primary/10 hover:text-primary">{wildcard ? "" : rule.listen_ip}:{rule.listen_port}</button>
       </Tooltip>
       <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+      {rule.tunnel && (
+        <>
+          <Tooltip content={`经 TLS 隧道（gost relay+tls）到出口节点 ${exitName ?? "#" + rule.tunnel_exit_id}，再由出口连接落地`}>
+            <Badge variant="success" className="whitespace-nowrap px-1 py-0 font-sans text-[10px]">TLS · {exitName ?? "#" + rule.tunnel_exit_id}</Badge>
+          </Tooltip>
+          <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+        </>
+      )}
       <div className="min-w-0 space-y-1">
         {ruleDestinations(rule).map((d) => (
           <div key={d.key} className="flex items-center gap-1.5">
@@ -358,7 +366,7 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
                     </button>
                   </TableCell>
                   <TableCell><NodeCell rule={r} node={nodeMap.get(r.node_id)} /></TableCell>
-                  <TableCell><RouteCell rule={r} node={nodeMap.get(r.node_id)} /></TableCell>
+                  <TableCell><RouteCell rule={r} node={nodeMap.get(r.node_id)} exitName={r.tunnel_exit_id ? nodeMap.get(r.tunnel_exit_id)?.name : undefined} /></TableCell>
                   <TableCell>
                     <Tooltip content={r.status.started_at ? `启动于 ${escTime(r.status.started_at)}${r.status.restarts && r.status.restarts !== "0" ? ` · 重启 ${r.status.restarts} 次` : ""}` : undefined}>
                       <span><StatusLabel tone={st.tone} live={st.live}>{st.label}</StatusLabel></span>

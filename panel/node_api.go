@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -27,6 +29,44 @@ type nodeRulePayload struct {
 	Env        string `json:"env"`
 	Quota      int64  `json:"quota"` //流量配额字节，0不限；节点本地执行超限停机
 	QuotaReset int64  `json:"quota_reset"`
+	// TLS 隧道规则：Tunnel 非空时节点先启动本机 gost 再启动 tcp_pool；
+	// 出口未就绪时 Tunnel 为空、TunnelPending 给出原因，节点不启动该规则。
+	Tunnel        *tunnelPayload `json:"tunnel,omitempty"`
+	TunnelPending string         `json:"tunnel_pending,omitempty"`
+	Probe         string         `json:"probe,omitempty"` // 节点侧测活目标 host:port，空则取 env 中的远端
+}
+
+// Equal 供 slices.Equal 比较两次拉取的规则集（含指针字段的值比较）。
+func (p nodeRulePayload) Equal(o nodeRulePayload) bool {
+	a, _ := json.Marshal(p)
+	b, _ := json.Marshal(o)
+	return string(a) == string(b)
+}
+
+// nodeRulePayloadFor 生成下发给节点的单条规则。
+func (a *API) nodeRulePayloadFor(rl *Rule) nodeRulePayload {
+	desired := rl.DesiredState
+	if desired == "" {
+		desired = "running"
+	}
+	p := nodeRulePayload{
+		Tag:        rl.Tag,
+		Revision:   rl.UpdatedAt.UnixMilli(),
+		Desired:    desired,
+		Env:        a.sd.EnvFileContent(rl),
+		Quota:      rl.TrafficQuotaBytes,
+		QuotaReset: rl.QuotaReset,
+	}
+	if ruleUsesTunnel(rl) {
+		exit := a.store.GetNode(rl.TunnelExitID)
+		p.Tunnel, p.TunnelPending = buildTunnelPayload(rl, exit)
+		p.Revision = tunnelRevision(p.Revision, p.Env, p.Tunnel, p.TunnelPending)
+		// 隧道规则测的是中转到出口这一段；出口未就绪时也不去测本机隧道端口
+		if exit != nil && exit.Address != "" && exit.TunnelPort > 0 {
+			p.Probe = net.JoinHostPort(exit.Address, strconv.Itoa(exit.TunnelPort))
+		}
+	}
+	return p
 }
 
 // handleNodePull 被控机拉取自己的期望规则集（全量下发，被控端做差量 reconcile）。
@@ -42,24 +82,16 @@ func (a *API) handleNodePull(w http.ResponseWriter, r *http.Request) {
 	}
 	payload := make([]nodeRulePayload, 0, len(rules))
 	for _, rl := range rules {
-		desired := rl.DesiredState
-		if desired == "" {
-			desired = "running"
-		}
-		payload = append(payload, nodeRulePayload{
-			Tag:        rl.Tag,
-			Revision:   rl.UpdatedAt.UnixMilli(),
-			Desired:    desired,
-			Env:        a.sd.EnvFileContent(rl),
-			Quota:      rl.TrafficQuotaBytes,
-			QuotaReset: rl.QuotaReset,
-		})
+		payload = append(payload, a.nodeRulePayloadFor(rl))
 	}
 	resp := map[string]any{
 		"node_id":  node.ID,
 		"interval": nodePullIntervalSec,
 		"rules":    payload,
 		"deleting": node.Deleting,
+	}
+	if node.TunnelPort > 0 && node.TunnelSecret != "" && !node.Deleting {
+		resp["tunnel_server"] = tunnelServerPayload{Port: node.TunnelPort, Password: node.TunnelSecret}
 	}
 	// 只下发版本标签；节点自行从本机配置的仓库下载并校验，且只升不降
 	if node.UpgradeTo != "" && !node.Deleting {
@@ -84,6 +116,8 @@ func (a *API) handleNodeReport(w http.ResponseWriter, r *http.Request) {
 		Probes          map[string]*ProbeResult `json:"probes"`
 		Error           string                  `json:"error"`
 		UpgradeError    string                  `json:"upgrade_error"`
+		TunnelCert      string                  `json:"tunnel_cert"`
+		TunnelError     string                  `json:"tunnel_error"`
 		CleanupComplete bool                    `json:"cleanup_complete"`
 	}
 	if err := readBody(r, &req); err != nil {
@@ -116,6 +150,12 @@ func (a *API) handleNodeReport(w http.ResponseWriter, r *http.Request) {
 	if msg := []rune(req.UpgradeError); len(msg) > 300 {
 		req.UpgradeError = string(msg[:300])
 	}
+	if msg := []rune(req.TunnelError); len(msg) > 300 {
+		req.TunnelError = string(msg[:300])
+	}
+	if len(req.TunnelCert) > 8192 || !strings.HasPrefix(req.TunnelCert, "-----BEGIN CERTIFICATE-----") {
+		req.TunnelCert = ""
+	}
 	rep := NodeReport{
 		At:            time.Now(),
 		Machine:       req.Machine,
@@ -126,6 +166,8 @@ func (a *API) handleNodeReport(w http.ResponseWriter, r *http.Request) {
 		Probes:        req.Probes,
 		Error:         req.Error,
 		UpgradeError:  req.UpgradeError,
+		TunnelCert:    req.TunnelCert,
+		TunnelError:   req.TunnelError,
 	}
 	if rep.Statuses == nil {
 		rep.Statuses = map[string]UnitStatus{}
@@ -164,19 +206,22 @@ func (a *API) handleNodesList(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		row := map[string]any{
-			"id":         n.ID,
-			"name":       n.Name,
-			"online":     NodeOnline(n),
-			"last_seen":  isoTime(n.LastSeen),
-			"rule_count": ruleCount[n.ID],
-			"deleting":   n.Deleting,
-			"address":    n.Address,
+			"id":          n.ID,
+			"name":        n.Name,
+			"online":      NodeOnline(n),
+			"last_seen":   isoTime(n.LastSeen),
+			"rule_count":  ruleCount[n.ID],
+			"deleting":    n.Deleting,
+			"address":     n.Address,
+			"tunnel_port": n.TunnelPort,
 			"report": map[string]any{
-				"at":       isoTime(rep.At),
-				"machine":  rep.Machine,
-				"tcp_pool": rep.TCPoolVersion,
-				"panel":    rep.PanelVersion,
-				"statuses": statuses,
+				"at":           isoTime(rep.At),
+				"machine":      rep.Machine,
+				"tcp_pool":     rep.TCPoolVersion,
+				"panel":        rep.PanelVersion,
+				"statuses":     statuses,
+				"tunnel_ready": rep.TunnelCert != "",
+				"tunnel_error": rep.TunnelError,
 			},
 		}
 		if u.IsAdmin {
@@ -229,14 +274,37 @@ func (a *API) handleNodeUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name    *string `json:"name"`
-		Address *string `json:"address"`
+		Name       *string `json:"name"`
+		Address    *string `json:"address"`
+		TunnelPort *int    `json:"tunnel_port"`
 	}
 	if err := readBody(r, &req); err != nil {
 		errJSON(w, 400, "请求格式错误")
 		return
 	}
+	if req.Address != nil && strings.TrimSpace(*req.Address) == "" && req.TunnelPort == nil {
+		if cur := a.store.GetNode(id); cur != nil && cur.TunnelPort > 0 {
+			errJSON(w, 400, "该节点开启了 TLS 隧道出口，入口地址不能为空")
+			return
+		}
+	}
+	if req.TunnelPort != nil && *req.TunnelPort > 0 {
+		addr := ""
+		if cur := a.store.GetNode(id); cur != nil {
+			addr = cur.Address
+		}
+		if req.Address != nil {
+			addr = strings.TrimSpace(*req.Address)
+		}
+		if addr == "" {
+			errJSON(w, 400, "开启 TLS 隧道出口需要先填写入口地址（中转节点连接该地址）")
+			return
+		}
+	}
 	n, err := a.store.UpdateNode(id, req.Name, req.Address)
+	if err == nil && req.TunnelPort != nil {
+		n, err = a.store.SetNodeTunnel(id, *req.TunnelPort)
+	}
 	switch {
 	case err == ErrNotFound:
 		errJSON(w, 404, "节点不存在")
@@ -245,7 +313,7 @@ func (a *API) handleNodeUpdate(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		errJSON(w, 400, err.Error())
 	default:
-		writeJSON(w, 200, map[string]any{"node": map[string]any{"id": n.ID, "name": n.Name, "address": n.Address}})
+		writeJSON(w, 200, map[string]any{"node": map[string]any{"id": n.ID, "name": n.Name, "address": n.Address, "tunnel_port": n.TunnelPort}})
 	}
 }
 

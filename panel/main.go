@@ -127,8 +127,14 @@ func main() {
 		tcpoolBin     = flag.String("tcpool-bin", "", "被控模式：tcp_pool 二进制路径（默认 /root/tcp_pool）")
 		selfInstall   = flag.Bool("self-install", false, "被控模式：自安装（解压内嵌 tcp_pool + 注册自启动服务）后退出")
 		showVersion   = flag.Bool("version", false, "打印版本信息")
+		tunnelConfig  = flag.String("tunnel-config", "", "内部：按配置文件运行一个 TLS 隧道实例（由被控代理自动启动）")
 	)
 	flag.Parse()
+
+	if *tunnelConfig != "" {
+		log.SetFlags(log.LstdFlags)
+		log.Fatal(RunTunnelInstance(*tunnelConfig))
+	}
 
 	if *showVersion {
 		embed := "无"

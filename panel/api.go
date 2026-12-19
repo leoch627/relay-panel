@@ -17,7 +17,7 @@ import (
 
 // panelSemver 是版本号的唯一来源：发布标签必须是 "v"+panelSemver（CI 会校验），
 // 在线升级据此比较新旧。
-const panelSemver = "1.3.0"
+const panelSemver = "1.4.0"
 
 const panelVersion = "relay-panel v" + panelSemver + " (tcp_pool v1.8)"
 
@@ -187,9 +187,11 @@ type ruleDTO struct {
 	Advanced          map[string]int `json:"advanced"`
 	Remark            string         `json:"remark"`
 	NodeID            int64          `json:"node_id"`
-	RateLimitKBps     int            `json:"rate_limit_kbps"`     //实例限速 KB/s，0不限
-	TrafficQuotaBytes int64          `json:"traffic_quota_bytes"` //流量配额字节，0不限
-	ProxyProtocol     int            `json:"proxy_protocol"`      //PROXY protocol：0关闭 1=v1 2=v2
+	RateLimitKBps     int            `json:"rate_limit_kbps"`          //实例限速 KB/s，0不限
+	TrafficQuotaBytes int64          `json:"traffic_quota_bytes"`      //流量配额字节，0不限
+	ProxyProtocol     int            `json:"proxy_protocol"`           //PROXY protocol：0关闭 1=v1 2=v2
+	Tunnel            string         `json:"tunnel,omitempty"`         //空=直连，gost_tls=TLS 隧道
+	TunnelExitID      int64          `json:"tunnel_exit_id,omitempty"` //隧道出口节点
 }
 
 // validateRule 校验失败时直接写出错误响应并返回 nil。
@@ -254,6 +256,26 @@ func (a *API) checkRule(req *ruleDTO, existingTag string) (*Rule, int, string) {
 	} else if req.ProxyProtocol > 0 && a.sd != nil && !a.sd.KernelSupportsProxyProtocol() {
 		return nil, 400, "本机 tcp_pool 内核不支持 PROXY protocol，请重新执行安装脚本更新内核"
 	}
+	switch req.Tunnel {
+	case tunnelNone:
+		req.TunnelExitID = 0
+	case tunnelGostTLS:
+		if req.NodeID == 0 {
+			return nil, 400, "TLS 隧道只能用于被控节点上的规则，请选择中转节点"
+		}
+		if req.TunnelExitID == req.NodeID {
+			return nil, 400, "出口节点不能与中转节点相同"
+		}
+		exit := a.store.GetNode(req.TunnelExitID)
+		if exit == nil || exit.Deleting {
+			return nil, 400, "请选择有效的隧道出口节点"
+		}
+		if exit.TunnelPort <= 0 || exit.Address == "" {
+			return nil, 400, "出口节点 " + exit.Name + " 未开启 TLS 隧道或未填写入口地址（节点管理 → 编辑）"
+		}
+	default:
+		return nil, 400, "未知转发方式: " + req.Tunnel
+	}
 	if a.store.PortInUse(&Rule{NodeID: req.NodeID, ListenIP: req.ListenIP, ListenPort: req.ListenPort, EnableTCP: req.EnableTCP, EnableUDP: req.EnableUDP}, existingTag) {
 		return nil, 409, fmt.Sprintf("该节点上监听 %s:%d 已被其他规则占用", req.ListenIP, req.ListenPort)
 	}
@@ -281,6 +303,8 @@ func (a *API) checkRule(req *ruleDTO, existingTag string) (*Rule, int, string) {
 		RateLimitKBps:     req.RateLimitKBps,
 		TrafficQuotaBytes: req.TrafficQuotaBytes,
 		ProxyProtocol:     req.ProxyProtocol,
+		Tunnel:            req.Tunnel,
+		TunnelExitID:      req.TunnelExitID,
 	}, 200, ""
 }
 

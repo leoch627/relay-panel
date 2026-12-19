@@ -31,6 +31,9 @@ type ProcessManager struct {
 	binPath  string
 	logDir   string
 	children map[string]*procEntry
+	// argsFn 非空时子进程不读 env 文件，而是以这些参数运行 binPath（隧道实例）
+	argsFn    func(tag string) []string
+	logSuffix string
 }
 
 type procEntry struct {
@@ -85,7 +88,7 @@ func loadEnvFile(path string) []string {
 }
 
 func (m *ProcessManager) logFile(tag string) string {
-	return m.logDir + "/" + tag + ".log"
+	return m.logDir + "/" + tag + m.logSuffix + ".log"
 }
 
 func (m *ProcessManager) startLocked(tag string) error {
@@ -100,8 +103,13 @@ func (m *ProcessManager) startLocked(tag string) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(m.binPath)
-	cmd.Env = append(os.Environ(), loadEnvFile(m.confDir+"/"+tag+".conf")...)
+	var cmd *exec.Cmd
+	if m.argsFn != nil {
+		cmd = exec.Command(m.binPath, m.argsFn(tag)...)
+	} else {
+		cmd = exec.Command(m.binPath)
+		cmd.Env = append(os.Environ(), loadEnvFile(m.confDir+"/"+tag+".conf")...)
+	}
 	cmd.Stdout = logf
 	cmd.Stderr = logf
 	if err := cmd.Start(); err != nil {

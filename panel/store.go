@@ -46,12 +46,15 @@ type Rule struct {
 	OwnerID           int64          `json:"owner_id"`
 	Remark            string         `json:"remark"`
 	NodeID            int64          `json:"node_id"`
-	DesiredState      string         `json:"desired_state"`       // running | stopped
-	RateLimitKBps     int            `json:"rate_limit_kbps"`     //实例限速 KB/s，0不限
-	ProxyProtocol     int            `json:"proxy_protocol"`      //PROXY protocol：0关闭 1=v1 2=v2，仅 TCP；老数据缺省为关闭
-	TrafficQuotaBytes int64          `json:"traffic_quota_bytes"` //流量配额字节，0不限
-	OverQuota         bool           `json:"over_quota"`          //已超配额被自动停机
-	QuotaReset        int64          `json:"quota_reset"`         //显式启动时重置配额停机状态
+	DesiredState      string         `json:"desired_state"`               // running | stopped
+	RateLimitKBps     int            `json:"rate_limit_kbps"`             //实例限速 KB/s，0不限
+	ProxyProtocol     int            `json:"proxy_protocol"`              //PROXY protocol：0关闭 1=v1 2=v2，仅 TCP；老数据缺省为关闭
+	TrafficQuotaBytes int64          `json:"traffic_quota_bytes"`         //流量配额字节，0不限
+	Tunnel            string         `json:"tunnel,omitempty"`            //转发方式：空=直连，gost_tls=经 gost relay+tls 隧道到出口节点
+	TunnelExitID      int64          `json:"tunnel_exit_id,omitempty"`    //隧道出口节点
+	TunnelLocalPort   int            `json:"tunnel_local_port,omitempty"` //中转节点本机 gost 监听端口（127.0.0.1，自动分配）
+	OverQuota         bool           `json:"over_quota"`                  //已超配额被自动停机
+	QuotaReset        int64          `json:"quota_reset"`                 //显式启动时重置配额停机状态
 	CreatedAt         time.Time      `json:"created_at"`
 	UpdatedAt         time.Time      `json:"updated_at"`
 }
@@ -556,6 +559,9 @@ func (s *Store) upsertRuleLocked(r *Rule) error {
 		if !available {
 			return fmt.Errorf("所选节点不存在或正在清理")
 		}
+	}
+	if err := s.prepareTunnelLocked(r); err != nil {
+		return err
 	}
 	for _, x := range s.st.Rules {
 		if x.Tag != r.Tag && rulesConflict(x, r) {

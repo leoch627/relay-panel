@@ -17,6 +17,7 @@ type SystemdManager struct {
 	relaysConf string
 	bin        string
 	parser     string
+	unitPrefix string // 默认 tcp-pool@；gost 隧道实例用 relay-gost@
 }
 
 func NewSystemdManager(run *Runner, p Paths) *SystemdManager {
@@ -69,9 +70,16 @@ func (m *SystemdManager) EnvFileContent(r *Rule) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "LOCAL_IP=%s\n", r.ListenIP)
 	fmt.Fprintf(&b, "LOCAL_PORT=%d\n", r.ListenPort)
-	fmt.Fprintf(&b, "REMOTE_IP=%s\n", r.RemoteHost)
-	fmt.Fprintf(&b, "REMOTE_TCP_PORT=%d\n", r.RemoteTCPPort)
-	fmt.Fprintf(&b, "REMOTE_UDP_PORT=%d\n", r.RemoteUDPPort)
+	if ruleUsesTunnel(r) && r.TunnelLocalPort > 0 {
+		//隧道规则：tcp_pool 转给本机 gost，真实落地地址只出现在 gost 配置里
+		fmt.Fprintf(&b, "REMOTE_IP=127.0.0.1\n")
+		fmt.Fprintf(&b, "REMOTE_TCP_PORT=%d\n", r.TunnelLocalPort)
+		fmt.Fprintf(&b, "REMOTE_UDP_PORT=%d\n", r.TunnelLocalPort)
+	} else {
+		fmt.Fprintf(&b, "REMOTE_IP=%s\n", r.RemoteHost)
+		fmt.Fprintf(&b, "REMOTE_TCP_PORT=%d\n", r.RemoteTCPPort)
+		fmt.Fprintf(&b, "REMOTE_UDP_PORT=%d\n", r.RemoteUDPPort)
+	}
 	fmt.Fprintf(&b, "ENABLE_TCP=%d\n", b2i(r.EnableTCP))
 	fmt.Fprintf(&b, "ENABLE_UDP=%d\n", b2i(r.EnableUDP))
 	//统计快照路径（新版内核支持；旧内核会忽略未知 env）
@@ -199,7 +207,13 @@ func (m *SystemdManager) RemoveRuleFiles(rules []*Rule, tag string) error {
 	return writeFileAtomic(m.relaysConf, m.mirror(localRules(rules)), 0o644)
 }
 
-func (m *SystemdManager) unit(tag string) string { return "tcp-pool@" + tag + ".service" }
+func (m *SystemdManager) unit(tag string) string {
+	prefix := m.unitPrefix
+	if prefix == "" {
+		prefix = "tcp-pool@"
+	}
+	return prefix + tag + ".service"
+}
 
 func (m *SystemdManager) RestartRule(tag string) error {
 	_, _, err := m.run.Run("systemctl", "enable", m.unit(tag))

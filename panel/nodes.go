@@ -20,7 +20,10 @@ type Node struct {
 	ReportJSON string    `json:"report_json"`          // 最近一次上报原文
 	Deleting   bool      `json:"deleting"`             //保留密钥直到节点确认已清理实例
 	UpgradeTo  string    `json:"upgrade_to,omitempty"` //管理员要求升级到的版本标签，节点达到后清除
-	Address    string    `json:"address,omitempty"`    //用户连接该节点用的公网地址或域名，仅用于展示和复制入口
+	Address    string    `json:"address,omitempty"`    //用户连接该节点用的公网地址或域名；作为隧道出口时也是中转端连接的地址
+	// TLS 隧道出口：端口>0 时节点运行 gost relay+tls 服务端，供其他节点的隧道规则使用
+	TunnelPort   int    `json:"tunnel_port,omitempty"`
+	TunnelSecret string `json:"tunnel_secret,omitempty"` //隧道认证密码，主控生成，仅下发给节点
 }
 
 func cloneNode(n *Node) *Node { cp := *n; return &cp }
@@ -36,6 +39,8 @@ type NodeReport struct {
 	Probes        map[string]*ProbeResult `json:"probes,omitempty"` //节点侧定期测活
 	Error         string                  `json:"error,omitempty"`
 	UpgradeError  string                  `json:"upgrade_error,omitempty"` //节点最近一次在线升级失败的原因
+	TunnelCert    string                  `json:"tunnel_cert,omitempty"`   //出口节点的隧道自签证书（PEM，公开信息）
+	TunnelError   string                  `json:"tunnel_error,omitempty"`  //gost 下载或隧道服务端启动失败的原因
 }
 
 // ---------- store：nodes ----------
@@ -193,6 +198,11 @@ func (s *Store) BeginDeleteNode(id int64) (int, error) {
 	}
 	if node == nil {
 		return 0, ErrNotFound
+	}
+	for _, x := range s.st.Rules {
+		if ruleUsesTunnel(x) && x.TunnelExitID == id && x.NodeID != id {
+			return 0, fmt.Errorf("规则 %s 以该节点为隧道出口，请先修改或删除该规则", x.Tag)
+		}
 	}
 	oldRules, oldDeleting := s.st.Rules, node.Deleting
 	kept := make([]*Rule, 0, len(oldRules))

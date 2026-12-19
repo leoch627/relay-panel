@@ -10,11 +10,15 @@ export interface Rule {
   rate_limit_kbps: number; traffic_quota_bytes: number; over_quota: boolean;
   /** PROXY protocol：0 关闭，1 = v1，2 = v2；仅 TCP 生效（旧数据可能缺省） */
   proxy_protocol?: number;
+  /** 转发方式：空 = 直连，"gost_tls" = 经 TLS 隧道（gost relay+tls 协议）到出口节点 */
+  tunnel?: string; tunnel_exit_id?: number; tunnel_local_port?: number;
   status: UnitStatus; stats: RuleStats; probe?: ProbeResult | null; owner: string; node_name: string; my_rule: boolean;
 }
 export interface NodeInfo {
   id: number; name: string; key?: string; online: boolean; deleting?: boolean; last_seen: string; rule_count: number; address?: string;
-  report: { at: string; machine: MachineInfo; tcp_pool: string; panel: string; statuses: Record<string, UnitStatus>; stats?: Record<string, RuleStats> };
+  /** TLS 隧道出口端口，0 / 缺省表示不作为出口 */
+  tunnel_port?: number;
+  report: { at: string; machine: MachineInfo; tcp_pool: string; panel: string; statuses: Record<string, UnitStatus>; stats?: Record<string, RuleStats>; tunnel_ready?: boolean; tunnel_error?: string };
 }
 export interface MachineInfo { kernel?: string; hostname?: string; os?: string; cpu_cores?: number; load_avg?: string; mem_total?: number; mem_avail?: number }
 export interface TuningStatus {

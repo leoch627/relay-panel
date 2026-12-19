@@ -44,6 +44,11 @@ function NodeCard({ n, tlsReady, onInstall, onShowKey, onRegen, onDelete, onEdit
             {n.deleting ? <Badge variant="warning">清理中{n.online ? "" : " · 等待上线"}</Badge>
               : n.online ? <Badge variant="success">在线</Badge> : <Badge variant="destructive">离线</Badge>}
             <Badge variant="secondary">{n.rule_count} 条转发</Badge>
+            {!!n.tunnel_port && (
+              <Badge variant={n.report?.tunnel_error ? "destructive" : n.report?.tunnel_ready ? "success" : "warning"} title={n.report?.tunnel_error || (n.report?.tunnel_ready ? "隧道出口已就绪" : "等待节点上报隧道证书")}>
+                隧道出口 :{n.tunnel_port}
+              </Badge>
+            )}
           </div>
           <button type="button" onClick={onEdit} className="mt-1.5 flex max-w-full items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground">
             <Globe className="h-3 w-3 shrink-0" />
@@ -100,7 +105,7 @@ export function Nodes() {
   const [adding, setAdding] = useState(false);
   const [panel, setPanel] = useState<Panel | null>(null);
   const [tlsMode, setTLSMode] = useState<TLSMode>("auto");
-  const [edit, setEdit] = useState<{ id: number; name: string; address: string } | null>(null);
+  const [edit, setEdit] = useState<{ id: number; name: string; address: string; tunnel_port: string } | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const request = useCallback(async (signal: AbortSignal) => {
     const [nodeData, tls] = await Promise.all([
@@ -139,9 +144,13 @@ export function Nodes() {
     // 粘贴了 host:port 或 https://host 时只保留主机部分
     let address = edit.address.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").replace(/\/.*$/, "");
     address = splitHostPort(address)?.host ?? address;
+    const tp = edit.tunnel_port.trim();
+    const tunnel_port = tp === "" ? 0 : Number(tp);
+    if (!Number.isInteger(tunnel_port) || tunnel_port < 0 || tunnel_port > 65535) { toast.error("隧道端口需在 1-65535，留空表示关闭"); return; }
+    if (tunnel_port > 0 && !address) { toast.error("开启 TLS 隧道出口需要先填写入口地址"); return; }
     setSavingEdit(true);
     try {
-      await api(`/api/nodes/${edit.id}`, { method: "PUT", body: { name: edit.name.trim(), address } });
+      await api(`/api/nodes/${edit.id}`, { method: "PUT", body: { name: edit.name.trim(), address, tunnel_port } });
       toast.success(`已保存节点 ${edit.name.trim()}`);
       setEdit(null); reload();
     } catch (err) { toast.error(errMsg(err)); } finally { setSavingEdit(false); }
@@ -205,7 +214,7 @@ export function Nodes() {
               onShowKey={() => setPanel({ kind: "key", name: n.name, key: n.key || "" })}
               onRegen={() => regen(n)}
               onDelete={() => del(n)}
-              onEdit={() => setEdit({ id: n.id, name: n.name, address: n.address || "" })}
+              onEdit={() => setEdit({ id: n.id, name: n.name, address: n.address || "", tunnel_port: n.tunnel_port ? String(n.tunnel_port) : "" })}
             />
           ))}
         </div>
@@ -244,7 +253,12 @@ export function Nodes() {
               <div className="space-y-2">
                 <Label htmlFor="node-edit-addr">入口地址</Label>
                 <Input id="node-edit-addr" className="font-mono" value={edit.address} placeholder="203.0.113.1 或 hk.example.com" onChange={(e) => setEdit({ ...edit, address: e.target.value })} />
-                <p className="text-xs text-muted-foreground">用户连这台中转用的公网 IP 或域名。填了以后，转发规则页点端口就能复制完整入口。</p>
+                <p className="text-xs text-muted-foreground">用户连这台中转用的公网 IP 或域名。填了以后，转发规则页点端口就能复制完整入口。作为隧道出口时，中转节点也连这个地址。</p>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="node-edit-tunnel">TLS 隧道出口端口</Label>
+                <Input id="node-edit-tunnel" className="font-mono" inputMode="numeric" value={edit.tunnel_port} placeholder="留空不开启，如 8443" onChange={(e) => setEdit({ ...edit, tunnel_port: e.target.value })} />
+                <p className="text-xs text-muted-foreground">开启后本节点运行 relay+tls 服务端（与 gost 协议兼容），其他节点的「TLS 隧道」规则可以选它当出口。需在防火墙放行该 TCP 端口；证书和密码自动生成。</p>
               </div>
             </form>
           )}

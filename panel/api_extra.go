@@ -160,6 +160,7 @@ func (a *API) handleRulesExport(w http.ResponseWriter, r *http.Request) {
 			Remark: rl.Remark, NodeID: rl.NodeID,
 			RateLimitKBps: rl.RateLimitKBps, TrafficQuotaBytes: rl.TrafficQuotaBytes,
 			ProxyProtocol: ruleProxyProtocol(rl),
+			Tunnel:        rl.Tunnel, TunnelExitID: rl.TunnelExitID,
 		})
 	}
 	writeJSON(w, 200, map[string]any{"rules": out, "exported_at": time.Now().Format(time.RFC3339)})

@@ -21,7 +21,10 @@ export function ruleState(r: Pick<Rule, "status" | "desired_state" | "over_quota
     case "activating": return { label: "启动中", tone: "warning", group: "running" };
     case "pending": return { label: "等待节点", tone: "warning", group: "running" };
     case "inactive": return { label: "未运行", tone: "warning", group: "issue" };
-    default: return { label: r.status?.active && r.status.active !== "unknown" ? r.status.active : "状态未知", tone: "secondary", group: "running" };
+    case "tunnel-pending": return { label: "等待隧道出口", tone: "warning", group: "issue" };
+    default:
+      if (r.status?.active?.startsWith("tunnel-")) return { label: "隧道异常", tone: "destructive", group: "issue" };
+      return { label: r.status?.active && r.status.active !== "unknown" ? r.status.active : "状态未知", tone: "secondary", group: "running" };
   }
 }
 

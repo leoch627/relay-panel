@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -44,6 +45,11 @@ type Slave struct {
 	updater        *Updater
 	upgradeMu      sync.Mutex
 	upgrade        slaveUpgrade
+	// TLS 隧道实例（与 tcp_pool 实例分开管理，见 slave_tunnel.go）
+	tunnelMgr  RuleRunner
+	tunnelProc *ProcessManager // 直跑模式非 nil
+	selfBin    string
+	systemdDir string
 }
 
 // slaveUpgrade 记录在线升级的进度。下载在后台进行，不阻塞配置拉取与配额巡检；
@@ -93,6 +99,7 @@ func NewSlave(masterURL, nodeKey string, run *Runner, p Paths, tlsCfg *tls.Confi
 	} else {
 		s.mgr = NewSystemdManager(run, p)
 	}
+	s.initTunnel(p)
 	return s
 }
 
@@ -132,6 +139,8 @@ type pullResponse struct {
 	Error     string            `json:"error"`
 	Deleting  bool              `json:"deleting"`
 	UpgradeTo string            `json:"upgrade_to"` // 主控要求升级到的版本标签
+	// 本节点作为 TLS 隧道出口时的服务端参数
+	TunnelServer *tunnelServerPayload `json:"tunnel_server"`
 }
 
 func (s *Slave) request(method, path string, body any, out any) error {
@@ -310,6 +319,10 @@ func (s *Slave) reconcile(pr *pullResponse, st *slaveState) bool {
 			log.Printf("[slave] 移除实例 %s 失败: %v", tag, err)
 			continue
 		}
+		if err := s.dropTunnelInstance(tag); err != nil {
+			log.Printf("[slave] 移除实例 %s 的隧道失败: %v", tag, err)
+			continue
+		}
 		if !s.run.DryRun {
 			if err := rmFile(filepath.Join(s.confDir, tag+".conf")); err != nil {
 				log.Printf("[slave] 清理实例 %s 配置失败: %v", tag, err)
@@ -346,8 +359,17 @@ func (s *Slave) reconcile(pr *pullResponse, st *slaveState) bool {
 			changed = true
 		}
 		_, blocked := st.QuotaStops[tag]
+		run := r.Desired != "stopped" && !blocked && r.TunnelPending == ""
+		if r.TunnelPending != "" {
+			log.Printf("[slave] 实例 %s 的隧道出口未就绪，暂不启动: %s", tag, r.TunnelPending)
+		}
+		// 隧道先于 tcp_pool 启动，tcp_pool 预连接一开始就能连上本机隧道端口
+		if err := s.applyRuleTunnel(r, run); err != nil {
+			log.Printf("[slave] 应用实例 %s 的隧道失败: %v", tag, err)
+			continue
+		}
 		var err error
-		if r.Desired == "stopped" || blocked {
+		if !run {
 			err = s.mgr.StopRule(tag)
 		} else {
 			err = s.mgr.RestartRule(tag)
@@ -368,7 +390,7 @@ func (s *Slave) collectStatuses(pr *pullResponse, st *slaveState) map[string]Uni
 		statuses[tag] = s.mgr.Status(tag)
 	}
 	for _, r := range pr.Rules {
-		statuses[r.Tag] = s.mgr.Status(r.Tag)
+		statuses[r.Tag] = s.mergeTunnelStatus(r, s.mgr.Status(r.Tag))
 	}
 	return statuses
 }
@@ -380,7 +402,10 @@ func (s *Slave) ensureRunning(pr *pullResponse, st *slaveState) {
 	for _, r := range pr.Rules {
 		_, blocked := st.QuotaStops[r.Tag]
 		revision, applied := st.Applied[r.Tag]
-		if r.Desired != "stopped" && !blocked && applied && revision == r.Revision && r.QuotaReset == st.QuotaResets[r.Tag] {
+		if r.Desired != "stopped" && !blocked && applied && revision == r.Revision && r.QuotaReset == st.QuotaResets[r.Tag] && r.TunnelPending == "" {
+			if r.Tunnel != nil && s.tunnelProc != nil {
+				s.tunnelProc.EnsureAlive(r.Tag)
+			}
 			s.proc.EnsureAlive(r.Tag)
 		}
 	}
@@ -435,6 +460,13 @@ func (s *Slave) enforceQuotas(pr *pullResponse, state *slaveState) (map[string]*
 }
 
 func nodeProbeTarget(r nodeRulePayload) (string, int, bool, bool) {
+	if r.Probe != "" {
+		host, port, err := net.SplitHostPort(r.Probe)
+		if n, perr := strconv.Atoi(port); err == nil && perr == nil && validPort(n) {
+			return host, n, false, true
+		}
+		return "", 0, false, false
+	}
 	parsed := &Rule{EnableTCP: true, EnableUDP: true}
 	for _, line := range strings.Split(r.Env, "\n") {
 		kv := strings.SplitN(line, "=", 2)
@@ -557,7 +589,10 @@ func (s *Slave) Run() {
 				s.saveState(st)
 			}
 			s.ensureRunning(&pr, &st)
+			tunnelCert, tunnelErr := s.syncTunnelServer(pr.TunnelServer)
 			report := map[string]any{
+				"tunnel_cert":      tunnelCert,
+				"tunnel_error":     tunnelErr,
 				"machine":          ReadMachineInfo(),
 				"tcp_pool_version": tcpVer,
 				"panel_version":    panelVersion,
@@ -647,6 +682,9 @@ func (s *Slave) applyUpgrade(tmp string) {
 	log.Printf("[slave] 新版本已安装，重新启动代理")
 	if s.proc != nil {
 		s.proc.StopAll() // 直跑实例随代理重启；systemd 实例不受影响
+		if s.tunnelProc != nil {
+			s.tunnelProc.StopAll()
+		}
 	}
 	if err := s.updater.restart(); err != nil {
 		// 仍在运行旧代码；直跑实例由下一轮 ensureRunning 拉起
