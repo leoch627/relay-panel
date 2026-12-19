@@ -34,6 +34,12 @@ REMOTE_TCP_PORT=27015
 [broken]
 LOCAL_IP=0.0.0.0
 REMOTE_IP=1.2.3.4
+
+[bad tag!]
+LOCAL_IP=0.0.0.0
+LOCAL_PORT=20003
+REMOTE_IP=1.2.3.4
+REMOTE_TCP_PORT=80
 `
 
 func migrateFixture(t *testing.T, conf string) (*Store, Paths) {
@@ -70,7 +76,7 @@ func TestMigrationKeepsConflictingRules(t *testing.T) {
 	if len(m.Unimported) != 1 || m.Unimported[0].Rule.Tag != "web_v6" || !strings.Contains(m.Unimported[0].Reason, "web") {
 		t.Fatalf("unimported: %+v", m.Unimported)
 	}
-	if strings.Join(m.Incomplete, ",") != "broken" {
+	if strings.Join(m.Incomplete, ",") != "bad tag!,broken" {
 		t.Fatalf("incomplete: %v", m.Incomplete)
 	}
 
@@ -118,7 +124,7 @@ func TestMigrationKeepsConflictingRules(t *testing.T) {
 	if len(doc.Reasons) != 1 || doc.Reasons[0]["tag"] != "web_v6" || doc.Reasons[0]["reason"] == "" {
 		t.Fatalf("reasons: %+v", doc.Reasons)
 	}
-	if strings.Join(doc.Incomplete, ",") != "broken" || doc.Backup != m.BackupPath {
+	if strings.Join(doc.Incomplete, ",") != "bad tag!,broken" || doc.Backup != m.BackupPath {
 		t.Fatalf("doc: %+v", doc)
 	}
 

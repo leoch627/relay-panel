@@ -30,10 +30,11 @@ func importRelays(path string) []*Rule {
 	return rules
 }
 
-// parseRelays 解析 relays.conf 内容，返回可导入的规则，以及缺关键字段、无法导入的分节名。
+// parseRelays 解析 relays.conf 内容，返回可导入的规则，以及标签不合法或缺关键字段、无法导入的分节名。
 func parseRelays(data []byte) ([]*Rule, []string) {
 	var rules []*Rule
 	var cur *Rule
+	var incomplete []string
 	for _, raw := range strings.Split(string(data), "\n") {
 		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
@@ -43,6 +44,7 @@ func parseRelays(data []byte) ([]*Rule, []string) {
 			tag := line[1 : len(line)-1]
 			if !tagRe.MatchString(tag) {
 				cur = nil
+				incomplete = append(incomplete, tag) //面板不接受的标签名，原文在备份里
 				continue
 			}
 			cur = &Rule{EnableTCP: true, EnableUDP: true, Advanced: map[string]int{}}
@@ -95,7 +97,6 @@ func parseRelays(data []byte) ([]*Rule, []string) {
 	}
 	// 过滤缺关键字段的残缺分节
 	out := rules[:0]
-	var incomplete []string
 	for _, r := range rules {
 		if r.ListenIP != "" && validPort(r.ListenPort) && r.RemoteHost != "" &&
 			(validPort(r.RemoteTCPPort) || validPort(r.RemoteUDPPort)) {

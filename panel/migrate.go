@@ -172,7 +172,7 @@ func (m *relaysMigration) Log(path string) {
 		log.Printf("  - %s（%s）：%s", u.Rule.Tag, net.JoinHostPort(u.Rule.ListenIP, strconv.Itoa(u.Rule.ListenPort)), u.Reason)
 	}
 	for _, tag := range m.Incomplete {
-		log.Printf("  - %s：缺少监听地址、端口或远端，无法导入", tag)
+		log.Printf("  - %s：标签不合法或缺少监听地址、端口、远端，无法导入", tag)
 	}
 	switch {
 	case m.UnimportedPath != "":
