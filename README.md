@@ -74,6 +74,8 @@ npm run build                                      # 产物输出 panel/web/
 
 转发内核、systemd 模板与原版 `relay` CLI 保持兼容（`/etc/tcp_pool/relays.conf` 双向同步）。
 
+面板第一次启动、还没有任何规则时，会导入已有的 `relays.conf`。导入前原文件会原样备份为 `relays.conf.pre-panel.bak`（已存在则追加时间戳）；备份失败时面板不导入也不启动。因监听冲突、同名或缺字段没能导入的规则会在启动日志里逐条列出，并写入 `relays.conf.unimported.json`，改好端口或标签后可整份粘贴到规则页的“导入 JSON”。
+
 ## UDP 转发与限额
 
 创建规则时可选择仅 TCP、仅 UDP，或同时启用两者。UDP-only 只需填写 UDP 远端端口；TCP 和 UDP 可以使用同一监听端口，也可以分别转发到不同的远端端口。批量添加例如：
