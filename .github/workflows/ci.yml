@@ -10,6 +10,8 @@ permissions:
 jobs:
   linux:
     runs-on: self-hosted
+    # 自建 runner：fork 来的 PR 不在本机跑
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -73,6 +75,8 @@ jobs:
 
   panel:
     runs-on: self-hosted
+    # 自建 runner：fork 来的 PR 不在本机跑
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
