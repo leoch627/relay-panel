@@ -1,0 +1,9 @@
+name: probe-plain
+on:
+  push:
+    branches: [claude/runner-probe2]
+jobs:
+  probe:
+    runs-on: self-hosted
+    steps:
+      - run: echo "plain probe on $(hostname)"
