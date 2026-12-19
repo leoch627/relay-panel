@@ -9,7 +9,9 @@ permissions:
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
+    # 自建 runner：fork 来的 PR 不在本机跑
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -72,7 +74,9 @@ jobs:
           echo "parser regression passed"
 
   panel:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
+    # 自建 runner：fork 来的 PR 不在本机跑
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -94,7 +98,7 @@ jobs:
         run: python3 tests/test_tunnel.py
 
   dist:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 20
     needs: [linux, panel]
     if: github.ref_type == 'tag' || github.ref == 'refs/heads/main'
@@ -104,8 +108,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install cross toolchains
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf file
+          # 自建 runner 上预装即可跳过；缺了才用 sudo 装
+          if command -v aarch64-linux-gnu-gcc >/dev/null && command -v arm-linux-gnueabihf-gcc >/dev/null && command -v file >/dev/null; then
+            echo "cross toolchains already installed"
+          else
+            sudo apt-get update
+            sudo apt-get install -y gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf file
+          fi
       - uses: mlugg/setup-zig@v1
         with:
           version: 0.13.0
@@ -164,7 +173,7 @@ jobs:
           path: dist/*
 
   docker:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 20
     needs: [linux, panel]
     # 主分支发布 edge；vX.Y.Z 标签发布对应版本号与 latest
