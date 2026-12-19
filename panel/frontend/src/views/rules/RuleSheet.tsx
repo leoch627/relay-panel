@@ -115,8 +115,7 @@ export function RuleSheet({ open, mode, rule, nodes, rules, onClose, onSaved }: 
 
   const set = <K extends keyof RuleForm>(k: K, v: RuleForm[K]) => setF((p) => ({ ...p, [k]: v }));
   const tunnel = f.tunnel_exit_id !== "0";
-  // 隧道只走 TCP：切到隧道时关掉 UDP
-  const setTunnel = (v: string) => setF((p) => ({ ...p, tunnel_exit_id: v, ...(v !== "0" ? { enable_tcp: true, enable_udp: false } : {}) }));
+  const setTunnel = (v: string) => setF((p) => ({ ...p, tunnel_exit_id: v }));
   const exitCandidates = nodes.filter((n) => String(n.id) !== f.node_id && !n.deleting);
 
   // 同一节点上已占用的监听端口（编辑时排除自己），只用于随机挑空闲端口
@@ -162,7 +161,6 @@ export function RuleSheet({ open, mode, rule, nodes, rules, onClose, onSaved }: 
       else if (!exit || f.tunnel_exit_id === f.node_id) e.tunnel_exit_id = "请选择另一个节点作为出口";
       else if (!exit.tunnel_port || !exit.address) e.tunnel_exit_id = `出口节点 ${exit.name} 还没设置入口地址和隧道端口（节点页编辑）`;
       else if (!exit.tunnel_ready) e.tunnel_exit_id = `出口节点 ${exit.name} 还没上报隧道证书，请确认它已升级并在线`;
-      if (f.enable_udp) e.enable_tcp = "TLS 隧道只转发 TCP，请关闭 UDP";
     }
     if (f.proxy_protocol !== "0" && f.enable_tcp && nodeLacksProxyProtocol(nodes.find((n) => String(n.id) === f.node_id))) {
       e.proxy_protocol = "该节点的 tcp_pool 内核不支持 PROXY protocol，请先升级节点";
@@ -271,7 +269,7 @@ export function RuleSheet({ open, mode, rule, nodes, rules, onClose, onSaved }: 
               </Field>
               <div className="grid gap-3 sm:grid-cols-2">
                 <ProtoCard checked={f.enable_tcp} onChange={(v) => set("enable_tcp", v)} title="TCP" desc="预连接池加速，支持 splice 零拷贝" />
-                <ProtoCard checked={f.enable_udp} onChange={(v) => set("enable_udp", v)} title="UDP" desc={tunnel ? "TLS 隧道不转发 UDP" : "会话级转发，适合游戏 / DNS / QUIC"} />
+                <ProtoCard checked={f.enable_udp} onChange={(v) => set("enable_udp", v)} title="UDP" desc={tunnel ? "经隧道 UDP over TCP 转发（与 gost 兼容），适合 hy2 / QUIC / DNS" : "会话级转发，适合游戏 / DNS / QUIC"} />
               </div>
               {err("enable_tcp") && <p className="-mt-2 text-xs text-destructive">{err("enable_tcp")}</p>}
               <div className="grid gap-4 sm:grid-cols-2">

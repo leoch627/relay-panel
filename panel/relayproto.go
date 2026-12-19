@@ -61,6 +61,7 @@ const (
 	relayAddrIPv6   = 0x04
 
 	relayNetworkTCP = 0x0000
+	relayNetworkUDP = 0x0001
 )
 
 var errRelayBadVersion = errors.New("relay: 协议版本不对")
@@ -166,8 +167,14 @@ func decodeRelayAddr(b []byte) (string, uint16, error) {
 	return host, binary.BigEndian.Uint16(b[pos:]), nil
 }
 
-// marshalConnect 生成 CONNECT 请求：VER | CMD | FEALEN | FEATURES。
+// marshalConnect 生成 TCP CONNECT 请求：VER | CMD | FEALEN | FEATURES。
 func marshalConnect(user, pass, target string) ([]byte, error) {
+	return marshalConnectNet(user, pass, target, false)
+}
+
+// marshalConnectNet 生成 CONNECT 请求；udp 为 true 时与 gost 一样同时设置 FUDP 命令位和网络特性 UDP，
+// 之后每个数据报在流上以 2 字节长度前缀传输。
+func marshalConnectNet(user, pass, target string, udp bool) ([]byte, error) {
 	host, portStr, err := net.SplitHostPort(target)
 	if err != nil {
 		return nil, err
@@ -184,6 +191,10 @@ func marshalConnect(user, pass, target string) ([]byte, error) {
 	auth = append(auth, user...)
 	auth = append(auth, byte(len(pass)))
 	auth = append(auth, pass...)
+	cmd, network := byte(relayCmdConnect), []byte{0, 0}
+	if udp {
+		cmd, network = relayCmdConnect|relayFlagUDP, []byte{0, relayNetworkUDP}
+	}
 	addr, err := encodeRelayAddr(host, uint16(port))
 	if err != nil {
 		return nil, err
@@ -191,12 +202,12 @@ func marshalConnect(user, pass, target string) ([]byte, error) {
 	feats, err := encodeRelayFeatures([]relayFeature{
 		{typ: relayFeatureUserAuth, data: auth},
 		{typ: relayFeatureAddr, data: addr},
-		{typ: relayFeatureNetwork, data: []byte{0, 0}},
+		{typ: relayFeatureNetwork, data: network},
 	})
 	if err != nil {
 		return nil, err
 	}
-	out := []byte{relayVersion1, relayCmdConnect, byte(len(feats) >> 8), byte(len(feats))}
+	out := []byte{relayVersion1, cmd, byte(len(feats) >> 8), byte(len(feats))}
 	return append(out, feats...), nil
 }
 
