@@ -997,11 +997,19 @@ func TestTunnelUDPStalledSessionDoesNotBlockOthers(t *testing.T) {
 	<-accepted
 	other, _ := net.Dial("udp", pc.LocalAddr().String())
 	defer other.Close()
-	_, _ = other.Write([]byte("dns"))
-	select {
-	case <-accepted: // 第二个来源建立了自己的隧道连接
-	case <-time.After(5 * time.Second):
-		t.Fatal("second source blocked by stalled session")
+	// 监听套接字的接收缓冲可能还堆着大包，单个数据报会被内核丢掉，所以按 UDP 的方式重发
+	deadline := time.After(10 * time.Second)
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		_, _ = other.Write([]byte("dns"))
+		select {
+		case <-accepted: // 第二个来源建立了自己的隧道连接
+			return
+		case <-tick.C:
+		case <-deadline:
+			t.Fatal("second source blocked by stalled session")
+		}
 	}
 }
 
