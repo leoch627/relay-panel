@@ -1,0 +1,11 @@
+name: probe-c-permissions
+on: { push: { branches: [claude/runner-probe2] } }
+permissions:
+  contents: read
+jobs:
+  c:
+    runs-on: self-hosted
+    permissions:
+      contents: write
+      packages: write
+    steps: [ { run: echo perms } ]

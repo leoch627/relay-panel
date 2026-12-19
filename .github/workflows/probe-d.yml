@@ -1,0 +1,7 @@
+name: probe-d-timeout
+on: { push: { branches: [claude/runner-probe2] } }
+jobs:
+  d:
+    runs-on: self-hosted
+    timeout-minutes: 5
+    steps: [ { run: echo timeout } ]
