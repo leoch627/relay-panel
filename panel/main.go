@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"embed"
@@ -11,9 +12,11 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -137,8 +140,18 @@ func main() {
 		tcpoolBin     = flag.String("tcpool-bin", "", "被控模式：tcp_pool 二进制路径（默认 /root/tcp_pool）")
 		selfInstall   = flag.Bool("self-install", false, "被控模式：自安装（解压内嵌 tcp_pool + 注册自启动服务）后退出")
 		showVersion   = flag.Bool("version", false, "打印版本信息")
+		tunnelConf    = flag.String("tunnel", "", "TLS 隧道进程：按配置文件运行隧道客户端或出口服务端（由被控代理管理）")
 	)
 	flag.Parse()
+
+	if *tunnelConf != "" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := RunTunnel(ctx, *tunnelConf); err != nil {
+			log.Fatalf("[tunnel] %v", err)
+		}
+		return
+	}
 
 	if *showVersion {
 		embed := "无"

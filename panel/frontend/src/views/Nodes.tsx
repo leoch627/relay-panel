@@ -44,6 +44,7 @@ function NodeCard({ n, tlsReady, onInstall, onShowKey, onRegen, onDelete, onEdit
             {n.deleting ? <Badge variant="warning">清理中{n.online ? "" : " · 等待上线"}</Badge>
               : n.online ? <Badge variant="success">在线</Badge> : <Badge variant="destructive">离线</Badge>}
             <Badge variant="secondary">{n.rule_count} 条转发</Badge>
+            {!!n.tunnel_port && <Badge variant="secondary">隧道出口 :{n.tunnel_port}</Badge>}
           </div>
           <button type="button" onClick={onEdit} className="mt-1.5 flex max-w-full items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground">
             <Globe className="h-3 w-3 shrink-0" />
@@ -100,7 +101,7 @@ export function Nodes() {
   const [adding, setAdding] = useState(false);
   const [panel, setPanel] = useState<Panel | null>(null);
   const [tlsMode, setTLSMode] = useState<TLSMode>("auto");
-  const [edit, setEdit] = useState<{ id: number; name: string; address: string } | null>(null);
+  const [edit, setEdit] = useState<{ id: number; name: string; address: string; tunnelPort: string; tunnelReady: boolean } | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const request = useCallback(async (signal: AbortSignal) => {
     const [nodeData, tls] = await Promise.all([
@@ -141,7 +142,10 @@ export function Nodes() {
     address = splitHostPort(address)?.host ?? address;
     setSavingEdit(true);
     try {
-      await api(`/api/nodes/${edit.id}`, { method: "PUT", body: { name: edit.name.trim(), address } });
+      const tp = edit.tunnelPort.trim();
+      if (tp && !(/^\d+$/.test(tp) && +tp >= 1 && +tp <= 65535)) { toast.error("隧道端口需在 1-65535，留空表示不当出口"); return; }
+      if (tp && !address) { toast.error("当隧道出口需要先填入口地址"); return; }
+      await api(`/api/nodes/${edit.id}`, { method: "PUT", body: { name: edit.name.trim(), address, tunnel_port: tp ? Number(tp) : 0 } });
       toast.success(`已保存节点 ${edit.name.trim()}`);
       setEdit(null); reload();
     } catch (err) { toast.error(errMsg(err)); } finally { setSavingEdit(false); }
@@ -205,7 +209,7 @@ export function Nodes() {
               onShowKey={() => setPanel({ kind: "key", name: n.name, key: n.key || "" })}
               onRegen={() => regen(n)}
               onDelete={() => del(n)}
-              onEdit={() => setEdit({ id: n.id, name: n.name, address: n.address || "" })}
+              onEdit={() => setEdit({ id: n.id, name: n.name, address: n.address || "", tunnelPort: n.tunnel_port ? String(n.tunnel_port) : "", tunnelReady: !!n.tunnel_ready })}
             />
           ))}
         </div>
@@ -245,6 +249,14 @@ export function Nodes() {
                 <Label htmlFor="node-edit-addr">入口地址</Label>
                 <Input id="node-edit-addr" className="font-mono" value={edit.address} placeholder="203.0.113.1 或 hk.example.com" onChange={(e) => setEdit({ ...edit, address: e.target.value })} />
                 <p className="text-xs text-muted-foreground">用户连这台中转用的公网 IP 或域名。填了以后，转发规则页点端口就能复制完整入口。</p>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="node-edit-tunnel">TLS 隧道出口端口</Label>
+                <Input id="node-edit-tunnel" className="font-mono" inputMode="numeric" value={edit.tunnelPort} placeholder="留空表示不当出口，如 8443" onChange={(e) => setEdit({ ...edit, tunnelPort: e.target.value })} />
+                <p className="text-xs text-muted-foreground">
+                  填了以后，其他节点的转发规则可以选这台机器当 TLS 隧道出口。中转节点按上面的入口地址和这个端口连过来，需要在防火墙放行该 TCP 端口。
+                  {!edit.tunnelReady && " 这个节点还没上报隧道证书，需要先升级到支持 TLS 隧道的版本。"}
+                </p>
               </div>
             </form>
           )}

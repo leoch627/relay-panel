@@ -12,6 +12,7 @@ import (
 // SystemdManager 负责把规则落到 /etc/tcp_pool/<tag>.conf 并管理 tcp-pool@<tag> 实例。
 // 面板同时维护 relays.conf 镜像，保持原版 relay CLI 工具可用。
 type SystemdManager struct {
+	prefix     string // 实例单元前缀，默认 tcp-pool@
 	run        *Runner
 	confDir    string
 	relaysConf string
@@ -67,11 +68,16 @@ func serviceTemplateFor(p Paths) string {
 // EnvFileContent 生成 systemd EnvironmentFile 内容，键与底层 tcp_pool.c 一致。
 func (m *SystemdManager) EnvFileContent(r *Rule) string {
 	var b strings.Builder
+	remoteHost, remoteTCP, remoteUDP := r.RemoteHost, r.RemoteTCPPort, r.RemoteUDPPort
+	if r.TunnelExitID != 0 {
+		//TLS 隧道：tcp_pool 转给本机隧道客户端，由它经出口节点连到落地
+		remoteHost, remoteTCP, remoteUDP = "127.0.0.1", r.TunnelLocalPort, r.TunnelLocalPort
+	}
 	fmt.Fprintf(&b, "LOCAL_IP=%s\n", r.ListenIP)
 	fmt.Fprintf(&b, "LOCAL_PORT=%d\n", r.ListenPort)
-	fmt.Fprintf(&b, "REMOTE_IP=%s\n", r.RemoteHost)
-	fmt.Fprintf(&b, "REMOTE_TCP_PORT=%d\n", r.RemoteTCPPort)
-	fmt.Fprintf(&b, "REMOTE_UDP_PORT=%d\n", r.RemoteUDPPort)
+	fmt.Fprintf(&b, "REMOTE_IP=%s\n", remoteHost)
+	fmt.Fprintf(&b, "REMOTE_TCP_PORT=%d\n", remoteTCP)
+	fmt.Fprintf(&b, "REMOTE_UDP_PORT=%d\n", remoteUDP)
 	fmt.Fprintf(&b, "ENABLE_TCP=%d\n", b2i(r.EnableTCP))
 	fmt.Fprintf(&b, "ENABLE_UDP=%d\n", b2i(r.EnableUDP))
 	//统计快照路径（新版内核支持；旧内核会忽略未知 env）
@@ -199,7 +205,13 @@ func (m *SystemdManager) RemoveRuleFiles(rules []*Rule, tag string) error {
 	return writeFileAtomic(m.relaysConf, m.mirror(localRules(rules)), 0o644)
 }
 
-func (m *SystemdManager) unit(tag string) string { return "tcp-pool@" + tag + ".service" }
+func (m *SystemdManager) unit(tag string) string {
+	prefix := m.prefix
+	if prefix == "" {
+		prefix = "tcp-pool@"
+	}
+	return prefix + tag + ".service"
+}
 
 func (m *SystemdManager) RestartRule(tag string) error {
 	_, _, err := m.run.Run("systemctl", "enable", m.unit(tag))

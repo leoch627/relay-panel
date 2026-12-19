@@ -51,3 +51,11 @@ python3 tests/test_panel_install.py
 ```bash
 python3 tests/test_relay_cli.py
 ```
+
+`test_tunnel.py` 编译 tcp_pool 和面板，用真实进程搭出「tcp_pool → 隧道客户端 → TLS → 出口服务端 → 落地」，
+验证落地收到的第一段字节就是带用户真实地址的 PROXY 头（v1/v2，直连与预连接池两种路径）、
+预连接在分配前不写任何字节，以及密码错误的隧道不会连到落地。需要 Linux、C 编译器、Go 和 openssl：
+
+```bash
+python3 tests/test_tunnel.py
+```
