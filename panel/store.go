@@ -54,6 +54,7 @@ type Rule struct {
 	QuotaReset        int64          `json:"quota_reset"`                 //显式启动时重置配额停机状态
 	TunnelExitID      int64          `json:"tunnel_exit_id,omitempty"`    //TLS 隧道出口节点，0 表示直连落地
 	TunnelLocalPort   int            `json:"tunnel_local_port,omitempty"` //中转节点上隧道客户端的回环端口，由面板分配
+	Group             string         `json:"group,omitempty"`             //规则组：同组规则在多台节点上跑同一份转发配置，编辑时一起同步
 	CreatedAt         time.Time      `json:"created_at"`
 	UpdatedAt         time.Time      `json:"updated_at"`
 }
@@ -611,6 +612,27 @@ func (s *Store) upsertRuleLocked(r *Rule) error {
 		return err
 	}
 	return nil
+}
+
+// SetRuleGroup 只修改规则的组名，不推进 UpdatedAt（节点按它判断是否重启实例）。
+// from 用于防止与并发编辑互相覆盖。
+func (s *Store) SetRuleGroup(tag, from, to string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, x := range s.st.Rules {
+		if x.Tag == tag {
+			if x.Group != from {
+				return fmt.Errorf("规则 %s 的分组已被修改，请刷新后重试", tag)
+			}
+			x.Group = to
+			if err := s.saveLocked(); err != nil {
+				x.Group = from
+				return err
+			}
+			return nil
+		}
+	}
+	return ErrNotFound
 }
 
 // SetRuleDesiredState 设置期望状态并推进版本（被控节点按版本变化感知重启）。

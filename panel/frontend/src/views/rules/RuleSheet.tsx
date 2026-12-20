@@ -8,7 +8,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { NodeSelect } from "@/components/node-select";
+import { NodeMultiSelect } from "@/components/node-select";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { RATE_UNITS, applyPastedPort, autoTag, listenersConflict, pickFreePort, rateError, rateFromKBps, rateToKBps, splitHostPort, type RateUnit } from "@/lib/ruleForm";
 
@@ -17,7 +17,7 @@ export type SheetMode = "create" | "edit" | "duplicate";
 interface RuleForm {
   tag: string; remark: string; listen_ip: string; listen_port: string;
   remote_host: string; remote_tcp_port: string; remote_udp_port: string;
-  enable_tcp: boolean; enable_udp: boolean; node_id: string;
+  enable_tcp: boolean; enable_udp: boolean; node_ids: string[];
   rate_limit: string; rate_unit: RateUnit; traffic_quota_gb: string; advanced: Record<string, string>;
   proxy_protocol: string;
   tunnel_exit_id: string; // "0" 直连落地
@@ -26,7 +26,7 @@ interface RuleForm {
 const emptyForm: RuleForm = {
   tag: "", remark: "", listen_ip: "0.0.0.0", listen_port: "", remote_host: "",
   remote_tcp_port: "", remote_udp_port: "", enable_tcp: true, enable_udp: true,
-  node_id: "0", rate_limit: "", rate_unit: "mbps", traffic_quota_gb: "", advanced: {}, proxy_protocol: "0", tunnel_exit_id: "0",
+  node_ids: ["0"], rate_limit: "", rate_unit: "mbps", traffic_quota_gb: "", advanced: {}, proxy_protocol: "0", tunnel_exit_id: "0",
 };
 
 // 节点上报的 tcp_pool --version 带特性列表；没有特性列表（未上报）时不判定
@@ -35,13 +35,15 @@ const nodeLacksProxyProtocol = (n?: NodeInfo) => {
   return v.includes("features:") && !v.includes("proxy_protocol");
 };
 
-function fromRule(r: Rule): RuleForm {
+function fromRule(r: Rule, rules: Rule[]): RuleForm {
+  const members = r.group ? rules.filter((x) => x.group === r.group) : [r];
+  const nodeIds = [String(r.node_id), ...members.map((x) => String(x.node_id)).filter((x) => x !== String(r.node_id))];
   const rate = rateFromKBps(r.rate_limit_kbps);
   return {
     tag: r.tag, remark: r.remark, listen_ip: r.listen_ip, listen_port: String(r.listen_port), remote_host: r.remote_host,
     remote_tcp_port: r.enable_tcp && r.remote_tcp_port ? String(r.remote_tcp_port) : "",
     remote_udp_port: r.enable_udp && r.remote_udp_port ? String(r.remote_udp_port) : "",
-    enable_tcp: r.enable_tcp, enable_udp: r.enable_udp, node_id: String(r.node_id),
+    enable_tcp: r.enable_tcp, enable_udp: r.enable_udp, node_ids: [...new Set(nodeIds)],
     rate_limit: rate.value, rate_unit: rate.unit,
     traffic_quota_gb: bytesToGBText(r.traffic_quota_bytes),
     advanced: Object.fromEntries(Object.entries(r.advanced || {}).map(([k, v]) => [k, String(v)])),
@@ -101,7 +103,7 @@ export function RuleSheet({ open, mode, rule, nodes, rules, onClose, onSaved }: 
     if (!open) return;
     setSubmitted(false);
     if (rule) {
-      const form = fromRule(rule);
+      const form = fromRule(rule, rules);
       if (mode === "duplicate") { form.tag = ""; form.listen_port = ""; }
       setF(form);
       setOrigQuota({ text: form.traffic_quota_gb, bytes: rule.traffic_quota_bytes });
@@ -111,17 +113,24 @@ export function RuleSheet({ open, mode, rule, nodes, rules, onClose, onSaved }: 
       setOrigQuota({ text: "", bytes: 0 });
       setAdvOpen(false);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 轮询刷新 rules 时不重置表单
   }, [open, rule, mode]);
 
+  const nodeId = f.node_ids[0] || "0"; //主节点：用于自动标签等单节点场景
+  const multi = f.node_ids.length > 1;
   const set = <K extends keyof RuleForm>(k: K, v: RuleForm[K]) => setF((p) => ({ ...p, [k]: v }));
   const tunnel = f.tunnel_exit_id !== "0";
   // 隧道只走 TCP：切到隧道时关掉 UDP
   const setTunnel = (v: string) => setF((p) => ({ ...p, tunnel_exit_id: v, ...(v !== "0" ? { enable_tcp: true, enable_udp: false } : {}) }));
-  const exitCandidates = nodes.filter((n) => String(n.id) !== f.node_id && !n.deleting);
+  const exitCandidates = nodes.filter((n) => !f.node_ids.includes(String(n.id)) && !n.deleting);
 
   // 同一节点上已占用的监听端口（编辑时排除自己），只用于随机挑空闲端口
-  const usedPorts = useMemo(() => rules.filter((r) => String(r.node_id) === f.node_id && (!editing || r.tag !== rule?.tag)).map((r) => r.listen_port), [rules, f.node_id, editing, rule]);
-  const nodeName = f.node_id === "0" ? "local" : nodes.find((n) => String(n.id) === f.node_id)?.name || "";
+  // 编辑时排除自己所在的整组（组成员会一起改）
+  const isSelf = (r: Rule) => editing && !!rule && (r.tag === rule.tag || (!!rule.group && r.group === rule.group));
+  const usedPorts = useMemo(() => rules.filter((r) => f.node_ids.includes(String(r.node_id)) && !isSelf(r)).map((r) => r.listen_port),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [rules, f.node_ids, editing, rule]);
+  const nodeName = multi ? "grp" : nodeId === "0" ? "local" : nodes.find((n) => String(n.id) === nodeId)?.name || "";
   const suggestedTag = isPort(f.listen_port) ? autoTag(nodeName, f.listen_port, rules.map((r) => r.tag)) : "";
   const tagValue = editing ? f.tag.trim() : f.tag.trim() || suggestedTag;
   const rateKB = rateToKBps(f.rate_limit, f.rate_unit);
@@ -129,9 +138,14 @@ export function RuleSheet({ open, mode, rule, nodes, rules, onClose, onSaved }: 
   // 和服务端同样的冲突规则：协议和监听地址都重叠才算占用
   const conflictWith = useMemo(() => {
     if (!isPort(f.listen_port)) return undefined;
-    const me = { node_id: Number(f.node_id) || 0, listen_ip: f.listen_ip.trim(), listen_port: Number(f.listen_port), enable_tcp: f.enable_tcp, enable_udp: f.enable_udp };
-    return rules.find((r) => (!editing || r.tag !== rule?.tag) && listenersConflict(me, { ...r, node_id: r.node_id || 0 }));
-  }, [rules, f.node_id, f.listen_ip, f.listen_port, f.enable_tcp, f.enable_udp, editing, rule]);
+    for (const id of f.node_ids) {
+      const me = { node_id: Number(id) || 0, listen_ip: f.listen_ip.trim(), listen_port: Number(f.listen_port), enable_tcp: f.enable_tcp, enable_udp: f.enable_udp };
+      const hit = rules.find((r) => !isSelf(r) && listenersConflict(me, { ...r, node_id: r.node_id || 0 }));
+      if (hit) return hit;
+    }
+    return undefined;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rules, f.node_ids, f.listen_ip, f.listen_port, f.enable_tcp, f.enable_udp, editing, rule]);
 
   // 远端地址粘贴成 1.2.3.4:443 时自动拆出端口
   const onHostBlur = () => {
@@ -147,7 +161,7 @@ export function RuleSheet({ open, mode, rule, nodes, rules, onClose, onSaved }: 
     if (f.tag.trim() && !TAG_RE.test(f.tag.trim())) e.tag = "字母、数字、下划线或横杠，1-32 位";
     else if (!editing && f.tag.trim() && rules.some((r) => r.tag === f.tag.trim())) e.tag = "这个标签已被使用";
     if (!isPort(f.listen_port)) e.listen_port = "端口需在 1-65535";
-    else if (conflictWith) e.listen_port = `和转发 ${conflictWith.tag} 的监听冲突`;
+    else if (conflictWith) e.listen_port = `和转发 ${conflictWith.tag}（${conflictWith.node_name}）的监听冲突`;
     if (!f.remote_host.trim()) e.remote_host = "请填写落地机 IP 或域名";
     else if (/\s/.test(f.remote_host.trim()) || (splitHostPort(f.remote_host) && !f.remote_host.trim().startsWith("["))) e.remote_host = "地址里不要带端口，端口填在下面";
     if (!f.enable_tcp && !f.enable_udp) e.enable_tcp = "TCP / UDP 至少启用一个";
@@ -155,17 +169,19 @@ export function RuleSheet({ open, mode, rule, nodes, rules, onClose, onSaved }: 
     if (f.enable_udp && (f.remote_udp_port || !f.enable_tcp) && !isPort(f.remote_udp_port)) e.remote_udp_port = "端口需在 1-65535";
     if (rateErr) e.rate_limit = rateErr;
     if (f.traffic_quota_gb && !(Number(f.traffic_quota_gb) >= 0)) e.traffic_quota_gb = "请输入非负数";
-    if (nodes.some((n) => String(n.id) === f.node_id && n.deleting)) e.node_id = "该节点正在清理，请选择其他节点";
+    if (f.node_ids.length === 0) e.node_ids = "至少选择一个运行节点";
+    else if (nodes.some((n) => f.node_ids.includes(String(n.id)) && n.deleting)) e.node_ids = "有节点正在清理，请取消勾选";
     if (tunnel) {
       const exit = nodes.find((n) => String(n.id) === f.tunnel_exit_id);
-      if (f.node_id === "0") e.tunnel_exit_id = "TLS 隧道的中转要放在被控节点上，请先选择运行节点";
-      else if (!exit || f.tunnel_exit_id === f.node_id) e.tunnel_exit_id = "请选择另一个节点作为出口";
+      if (f.node_ids.includes("0")) e.tunnel_exit_id = "TLS 隧道的中转要放在被控节点上，请取消勾选本机";
+      else if (!exit || f.node_ids.includes(f.tunnel_exit_id)) e.tunnel_exit_id = "请选择运行节点以外的节点作为出口";
       else if (!exit.tunnel_port || !exit.address) e.tunnel_exit_id = `出口节点 ${exit.name} 还没设置入口地址和隧道端口（节点页编辑）`;
       else if (!exit.tunnel_ready) e.tunnel_exit_id = `出口节点 ${exit.name} 还没上报隧道证书，请确认它已升级并在线`;
       if (f.enable_udp) e.enable_tcp = "TLS 隧道只转发 TCP，请关闭 UDP";
     }
-    if (f.proxy_protocol !== "0" && f.enable_tcp && nodeLacksProxyProtocol(nodes.find((n) => String(n.id) === f.node_id))) {
-      e.proxy_protocol = "该节点的 tcp_pool 内核不支持 PROXY protocol，请先升级节点";
+    const ppLacking = nodes.find((n) => f.node_ids.includes(String(n.id)) && nodeLacksProxyProtocol(n));
+    if (f.proxy_protocol !== "0" && f.enable_tcp && ppLacking) {
+      e.proxy_protocol = `节点 ${ppLacking.name} 的 tcp_pool 内核不支持 PROXY protocol，请先升级节点`;
     }
     const badAdv = Object.entries(f.advanced).find(([, v]) => v !== "" && !/^\d+$/.test(v));
     if (badAdv) e.advanced = `${badAdv[0]} 需为非负整数`;
@@ -186,7 +202,8 @@ export function RuleSheet({ open, mode, rule, nodes, rules, onClose, onSaved }: 
       remote_tcp_port: f.enable_tcp ? Number(f.remote_tcp_port) : 0,
       remote_udp_port: f.enable_udp ? Number(f.remote_udp_port || f.remote_tcp_port) : 0,
       enable_tcp: f.enable_tcp, enable_udp: f.enable_udp,
-      node_id: Number(f.node_id) || 0,
+      node_id: Number(nodeId) || 0,
+      node_ids: f.node_ids.map((x) => Number(x) || 0),
       rate_limit_kbps: rateKB || 0,
       traffic_quota_bytes: quotaBytes,
       proxy_protocol: f.enable_tcp ? Number(f.proxy_protocol) || 0 : 0,
@@ -196,7 +213,8 @@ export function RuleSheet({ open, mode, rule, nodes, rules, onClose, onSaved }: 
     setSaving(true);
     try {
       await api(editing ? `/api/rules/${encodeURIComponent(body.tag)}` : "/api/rules", { method: editing ? "PUT" : "POST", body });
-      toast.success(editing ? `已保存 ${body.tag}` : `已创建 ${body.tag}`, { description: body.node_id ? "节点将在约 5 秒内拉取生效" : undefined });
+      const many = body.node_ids.length > 1 || !!rule?.group;
+      toast.success(editing ? `已保存 ${body.tag}${many ? "（已同步整组）" : ""}` : `已创建 ${body.tag}${multi ? `（${body.node_ids.length} 台节点）` : ""}`, { description: body.node_ids.some((x) => x) ? "节点将在约 5 秒内拉取生效" : undefined });
       onSaved(); onClose();
     } catch (e) { toast.error(errMsg(e)); } finally { setSaving(false); }
   };
@@ -220,8 +238,9 @@ export function RuleSheet({ open, mode, rule, nodes, rules, onClose, onSaved }: 
                 <Field label="备注" htmlFor="r-remark" hint="可选">
                   <Input id="r-remark" value={f.remark} placeholder="如 电信优化线路" onChange={(e) => set("remark", e.target.value)} />
                 </Field>
-                <Field label="运行节点" htmlFor="r-node" error={err("node_id")} className="sm:col-span-2">
-                  <NodeSelect id="r-node" value={f.node_id} onChange={(v) => set("node_id", v)} nodes={nodes} />
+                <Field label="运行节点" htmlFor="r-node" error={err("node_ids")} className="sm:col-span-2"
+                  hint={multi ? `同一份配置在 ${f.node_ids.length} 台节点上各跑一个实例${editing ? "；保存会同步全组，取消勾选的节点会删除它上面的实例" : `，标签按节点生成，如 ${tagValue || "标签"}-n${f.node_ids.find((x) => x !== "0") || 1}`}` : "可多选：多台中转机跑同样的转发，之后编辑一处全部同步"}>
+                  <NodeMultiSelect id="r-node" value={f.node_ids} onChange={(v) => set("node_ids", v)} nodes={nodes} />
                 </Field>
               </div>
             </Section>
