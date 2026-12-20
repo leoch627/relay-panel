@@ -161,6 +161,7 @@ func (a *API) handleRulesExport(w http.ResponseWriter, r *http.Request) {
 			RateLimitKBps: rl.RateLimitKBps, TrafficQuotaBytes: rl.TrafficQuotaBytes,
 			ProxyProtocol: ruleProxyProtocol(rl),
 			TunnelExitID:  rl.TunnelExitID,
+			Group:         rl.Group,
 		})
 	}
 	writeJSON(w, 200, map[string]any{"rules": out, "exported_at": time.Now().Format(time.RFC3339)})
@@ -203,6 +204,7 @@ func (a *API) handleRulesImport(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		rl.OwnerID = u.ID
+		rl.Group = dto.Group
 		if err := a.store.CreateRule(rl); err != nil {
 			if err == ErrDuplicate {
 				skipped++

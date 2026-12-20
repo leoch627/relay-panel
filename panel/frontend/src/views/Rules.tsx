@@ -195,7 +195,7 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
       if (status !== "all" && ruleState(r).group !== status) return false;
       if (nodeFilter !== "all" && String(r.node_id) !== nodeFilter) return false;
       if (!s) return true;
-      return [r.tag, r.remark, r.remote_host, String(r.listen_port), r.node_name, r.owner].some((x) => x?.toLowerCase().includes(s));
+      return [r.tag, r.group, r.remark, r.remote_host, String(r.listen_port), r.node_name, r.owner].some((x) => x?.toLowerCase().includes(s));
     }), sort.key, sort.dir);
   }, [rules, q, status, nodeFilter, sort]);
 
@@ -241,8 +241,22 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
     } catch (e) { toast.error(errMsg(e)); }
   };
 
+  const groupCounts = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const x of rules) if (x.group) m.set(x.group, (m.get(x.group) || 0) + 1);
+    return m;
+  }, [rules]);
+  const groupSize = (r: Rule) => (r.group ? groupCounts.get(r.group) || 1 : 1);
+
+  const delGroup = async (r: Rule) => {
+    const n = groupSize(r);
+    if (!(await confirm({ title: `删除整组 ${r.group}？`, description: `会删除这组在 ${n} 台节点上的全部转发（${r.remote_host} 的同一份配置）。此操作不可撤销。`, confirmText: `删除 ${n} 条`, destructive: true }))) return;
+    try { await api(`/api/rules/${encodeURIComponent(r.tag)}?group=1`, { method: "DELETE" }); toast.success(`已删除规则组 ${r.group}`); reload(); }
+    catch (e) { toast.error(errMsg(e)); }
+  };
+
   const del = async (r: Rule) => {
-    const where = r.node_id === 0 ? "本机实例会立即停止并清理。" : "远端规则会在节点下次轮询时自动清理实例。";
+    const where = (r.node_id === 0 ? "本机实例会立即停止并清理。" : "远端规则会在节点下次轮询时自动清理实例。") + (groupSize(r) > 1 ? `\n只删除这台节点上的实例，规则组 ${r.group} 的其他节点不受影响。` : "");
     if (!(await confirm({ title: `删除转发 ${r.tag}？`, description: `监听 ${r.listen_ip}:${r.listen_port} → ${r.remote_host}\n${where}`, confirmText: "删除", destructive: true }))) return;
     try { await api(`/api/rules/${encodeURIComponent(r.tag)}`, { method: "DELETE" }); toast.success(`已删除 ${r.tag}`); reload(); }
     catch (e) { toast.error(errMsg(e)); }
@@ -358,7 +372,14 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
                   <TableCell className="pr-0"><Checkbox checked={sel} onCheckedChange={() => toggleOne(r.tag)} aria-label={`选择 ${r.tag}`} /></TableCell>
                   <TableCell>
                     <button className="text-left" onClick={() => openSheet("edit", r)}>
-                      <div className="font-medium hover:text-primary">{r.tag}</div>
+                      <div className="flex items-center gap-1.5 font-medium hover:text-primary">
+                        {r.tag}
+                        {groupSize(r) > 1 && (
+                          <Tooltip content={`规则组 ${r.group}：同一份配置跑在 ${groupSize(r)} 台节点上，编辑会同步全组`}>
+                            <Badge variant="secondary" className="px-1 py-0 text-[10px] font-normal">组 ×{groupSize(r)}</Badge>
+                          </Tooltip>
+                        )}
+                      </div>
                       {r.remark && <div className="max-w-44 truncate text-xs text-muted-foreground">{r.remark}</div>}
                     </button>
                   </TableCell>
@@ -399,7 +420,8 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
                           <DropdownMenuItem onSelect={() => openSheet("duplicate", r)}><Copy />复制为新规则</DropdownMenuItem>
                           {r.node_id === 0 && <DropdownMenuItem onSelect={() => setLogsRule(r)}><ScrollText />查看日志</DropdownMenuItem>}
                           <DropdownMenuSeparator />
-                          <DropdownMenuItem destructive onSelect={() => del(r)}><Trash2 />删除</DropdownMenuItem>
+                          <DropdownMenuItem destructive onSelect={() => del(r)}><Trash2 />{groupSize(r) > 1 ? "删除这台" : "删除"}</DropdownMenuItem>
+                          {groupSize(r) > 1 && <DropdownMenuItem destructive onSelect={() => delGroup(r)}><Trash2 />删除整组</DropdownMenuItem>}
                         </DropdownMenuContent>
                       </DropdownMenu>
                     </div>

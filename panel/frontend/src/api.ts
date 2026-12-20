@@ -13,6 +13,8 @@ export interface Rule {
   /** TLS 隧道出口节点 ID，0 或缺省表示直连落地 */
   tunnel_exit_id?: number;
   tunnel_local_port?: number;
+  /** 规则组：同组规则是同一份转发配置在多台节点上的实例，编辑时一起同步 */
+  group?: string;
   /** 隧道展示信息：出口节点名与中转端隧道客户端状态（active / inactive / waiting / unknown） */
   tunnel?: { exit_name: string; active: string } | null;
   status: UnitStatus; stats: RuleStats; probe?: ProbeResult | null; owner: string; node_name: string; my_rule: boolean;

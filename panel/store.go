@@ -54,6 +54,7 @@ type Rule struct {
 	QuotaReset        int64          `json:"quota_reset"`                 //显式启动时重置配额停机状态
 	TunnelExitID      int64          `json:"tunnel_exit_id,omitempty"`    //TLS 隧道出口节点，0 表示直连落地
 	TunnelLocalPort   int            `json:"tunnel_local_port,omitempty"` //中转节点上隧道客户端的回环端口，由面板分配
+	Group             string         `json:"group,omitempty"`             //规则组：同组规则在多台节点上跑同一份转发配置，编辑时一起同步
 	CreatedAt         time.Time      `json:"created_at"`
 	UpdatedAt         time.Time      `json:"updated_at"`
 }
