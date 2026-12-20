@@ -17,6 +17,7 @@ type Paths struct {
 	ConfDir     string // 底层配置目录，默认 /etc/tcp_pool
 	RelaysConf  string // 底层主配置文件 relays.conf
 	TCPPoolBin  string // 底层 C 程序
+	RelayParser string // 原版 relay CLI 的 relays.conf 解析器
 	SysctlFile  string // 调优 sysctl 配置
 	ModulesLoad string // 开机加载模块目录
 }
@@ -27,6 +28,7 @@ func DefaultPaths() Paths {
 		ConfDir:     "/etc/tcp_pool",
 		RelaysConf:  "/etc/tcp_pool/relays.conf",
 		TCPPoolBin:  "/root/tcp_pool",
+		RelayParser: "/usr/local/bin/tcp-pool-parse",
 		SysctlFile:  "/etc/sysctl.d/99-custom-network-tuning.conf",
 		ModulesLoad: "/etc/modules-load.d",
 	}
@@ -93,7 +95,22 @@ func validLocalIP(s string) bool {
 	return net.ParseIP(s) != nil
 }
 
-func isWildcardIP(s string) bool { return s == "0.0.0.0" || s == "::" }
+func isWildcardIP(s string) bool {
+	ip := net.ParseIP(s)
+	return ip != nil && ip.IsUnspecified()
+}
+
+// isAnyV6 reports whether s is the IPv6 unspecified address (::), which overlaps every listener.
+func isAnyV6(s string) bool { return isWildcardIP(s) && isIPv6(s) }
+
+// sameIP compares two listen addresses by value, so different spellings of one address match.
+func sameIP(a, b string) bool {
+	if a == b {
+		return true
+	}
+	x, y := net.ParseIP(a), net.ParseIP(b)
+	return x != nil && y != nil && x.Equal(y) && isIPv6(a) == isIPv6(b)
+}
 
 func isIPv6(s string) bool {
 	ip := net.ParseIP(s)

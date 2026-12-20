@@ -1,6 +1,6 @@
 import { useCallback, useState } from "react";
 import { toast } from "sonner";
-import { Cpu, HardDrive, KeyRound, Loader2, MoreHorizontal, Plus, RotateCcw, Server, Terminal, Trash2, Clock, Box, ShieldAlert } from "lucide-react";
+import { Cpu, Globe, HardDrive, KeyRound, Loader2, MoreHorizontal, Pencil, Plus, RotateCcw, Server, Terminal, Trash2, Clock, Box, ShieldAlert } from "lucide-react";
 import { api, errMsg, type NodeInfo } from "@/api";
 import { escTime, fmtBytes, fmtRelative } from "@/lib/utils";
 import { usePolling } from "@/lib/usePolling";
@@ -17,11 +17,12 @@ import { Tooltip } from "@/components/ui/tooltip";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { CodeBlock, CopyButton, EmptyState, ErrorBanner, PageHeader, StatusDot, nodeTone } from "@/components/common";
 import { confirm } from "@/components/confirm";
+import { splitHostPort } from "@/lib/ruleForm";
 
 type Panel = { kind: "install"; node: { name: string; key: string }; fresh?: boolean } | { kind: "key"; name: string; key: string; regenerated?: boolean };
 
-function NodeCard({ n, tlsReady, onInstall, onShowKey, onRegen, onDelete }: {
-  n: NodeInfo; tlsReady: boolean; onInstall: () => void; onShowKey: () => void; onRegen: () => void; onDelete: () => void;
+function NodeCard({ n, tlsReady, onInstall, onShowKey, onRegen, onDelete, onEdit }: {
+  n: NodeInfo; tlsReady: boolean; onInstall: () => void; onShowKey: () => void; onRegen: () => void; onDelete: () => void; onEdit: () => void;
 }) {
   const m = n.report?.machine || {};
   const memUsed = m.mem_total ? m.mem_total - (m.mem_avail || 0) : 0;
@@ -43,13 +44,19 @@ function NodeCard({ n, tlsReady, onInstall, onShowKey, onRegen, onDelete }: {
             {n.deleting ? <Badge variant="warning">清理中{n.online ? "" : " · 等待上线"}</Badge>
               : n.online ? <Badge variant="success">在线</Badge> : <Badge variant="destructive">离线</Badge>}
             <Badge variant="secondary">{n.rule_count} 条转发</Badge>
+            {!!n.tunnel_port && <Badge variant="secondary">隧道出口 :{n.tunnel_port}</Badge>}
           </div>
+          <button type="button" onClick={onEdit} className="mt-1.5 flex max-w-full items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground">
+            <Globe className="h-3 w-3 shrink-0" />
+            {n.address ? <span className="truncate font-mono">{n.address}</span> : <span className="italic">未设置入口地址</span>}
+          </button>
         </div>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button size="icon-sm" variant="ghost" className="-mr-2 -mt-1 text-muted-foreground"><MoreHorizontal /><span className="sr-only">更多</span></Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-40">
+            <DropdownMenuItem disabled={n.deleting} onSelect={onEdit}><Pencil />编辑节点</DropdownMenuItem>
             <DropdownMenuItem disabled={!n.key || !tlsReady} onSelect={onInstall}><Terminal />安装命令</DropdownMenuItem>
             <DropdownMenuItem disabled={!n.key} onSelect={onShowKey}><KeyRound />查看密钥</DropdownMenuItem>
             <DropdownMenuItem disabled={n.deleting} onSelect={onRegen}><RotateCcw />重置密钥</DropdownMenuItem>
@@ -94,6 +101,8 @@ export function Nodes() {
   const [adding, setAdding] = useState(false);
   const [panel, setPanel] = useState<Panel | null>(null);
   const [tlsMode, setTLSMode] = useState<TLSMode>("auto");
+  const [edit, setEdit] = useState<{ id: number; name: string; address: string; tunnelPort: string; tunnelReady: boolean } | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
   const request = useCallback(async (signal: AbortSignal) => {
     const [nodeData, tls] = await Promise.all([
       api<{ nodes: NodeInfo[] }>("/api/nodes", { signal }),
@@ -123,6 +132,23 @@ export function Nodes() {
       setAddOpen(false); setName(""); reload();
       showInstall(d.node, true);
     } catch (err) { toast.error(errMsg(err)); } finally { setAdding(false); }
+  };
+
+  const saveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!edit) return;
+    // 粘贴了 host:port 或 https://host 时只保留主机部分
+    let address = edit.address.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").replace(/\/.*$/, "");
+    address = splitHostPort(address)?.host ?? address;
+    setSavingEdit(true);
+    try {
+      const tp = edit.tunnelPort.trim();
+      if (tp && !(/^\d+$/.test(tp) && +tp >= 1 && +tp <= 65535)) { toast.error("隧道端口需在 1-65535，留空表示不当出口"); return; }
+      if (tp && !address) { toast.error("当隧道出口需要先填入口地址"); return; }
+      await api(`/api/nodes/${edit.id}`, { method: "PUT", body: { name: edit.name.trim(), address, tunnel_port: tp ? Number(tp) : 0 } });
+      toast.success(`已保存节点 ${edit.name.trim()}`);
+      setEdit(null); reload();
+    } catch (err) { toast.error(errMsg(err)); } finally { setSavingEdit(false); }
   };
 
   const regen = async (n: NodeInfo) => {
@@ -183,6 +209,7 @@ export function Nodes() {
               onShowKey={() => setPanel({ kind: "key", name: n.name, key: n.key || "" })}
               onRegen={() => regen(n)}
               onDelete={() => del(n)}
+              onEdit={() => setEdit({ id: n.id, name: n.name, address: n.address || "", tunnelPort: n.tunnel_port ? String(n.tunnel_port) : "", tunnelReady: !!n.tunnel_ready })}
             />
           ))}
         </div>
@@ -202,6 +229,40 @@ export function Nodes() {
           <DialogFooter>
             <Button variant="outline" onClick={() => setAddOpen(false)}>取消</Button>
             <Button type="submit" form="node-form" disabled={adding || !name.trim()}>{adding && <Loader2 className="animate-spin" />}创建并生成密钥</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!edit} onOpenChange={(v) => !v && setEdit(null)}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle>编辑节点</DialogTitle>
+            <DialogDescription>改名不影响节点上的转发和密钥。</DialogDescription>
+          </DialogHeader>
+          {edit && (
+            <form id="node-edit-form" onSubmit={saveEdit} className="space-y-4">
+              <div className="space-y-2">
+                <Label htmlFor="node-edit-name">节点名称</Label>
+                <Input id="node-edit-name" autoFocus value={edit.name} maxLength={64} onChange={(e) => setEdit({ ...edit, name: e.target.value })} required />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="node-edit-addr">入口地址</Label>
+                <Input id="node-edit-addr" className="font-mono" value={edit.address} placeholder="203.0.113.1 或 hk.example.com" onChange={(e) => setEdit({ ...edit, address: e.target.value })} />
+                <p className="text-xs text-muted-foreground">用户连这台中转用的公网 IP 或域名。填了以后，转发规则页点端口就能复制完整入口。</p>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="node-edit-tunnel">TLS 隧道出口端口</Label>
+                <Input id="node-edit-tunnel" className="font-mono" inputMode="numeric" value={edit.tunnelPort} placeholder="留空表示不当出口，如 8443" onChange={(e) => setEdit({ ...edit, tunnelPort: e.target.value })} />
+                <p className="text-xs text-muted-foreground">
+                  填了以后，其他节点的转发规则可以选这台机器当 TLS 隧道出口。中转节点按上面的入口地址和这个端口连过来，需要在防火墙放行该 TCP 端口。
+                  {!edit.tunnelReady && " 这个节点还没上报隧道证书，需要先升级到支持 TLS 隧道的版本。"}
+                </p>
+              </div>
+            </form>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEdit(null)}>取消</Button>
+            <Button type="submit" form="node-edit-form" disabled={savingEdit || !edit?.name.trim()}>{savingEdit && <Loader2 className="animate-spin" />}保存</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

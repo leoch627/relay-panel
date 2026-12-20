@@ -35,6 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/leoch627/relay-panel/main/panel_ins
 
 - **检查更新**：读取本仓库 GitHub Releases 的最新发布。只在打开该页或点击按钮时访问 GitHub，没有后台定时检查。
 - **升级主控**：下载与架构匹配的发行包，按同一发布里的 `SHA256SUMS` 校验，并确认其自报版本与标签一致，然后替换面板程序并原地重启（旧版本保留为 `relay-panel.bak`）。Docker 部署不支持，请拉取新镜像重建容器。
+- **节点自动升级**：节点上报的版本低于主控时，主控自动下发升级到主控当前版本（不访问 GitHub、不会超过主控版本），所以升级完主控后节点会跟着自动升级。设置 `PANEL_NODE_AUTO_UPGRADE=0`（写入 `/etc/relay-panel/panel.env`）可关闭，改为手动。
 - **升级节点**：主控只向节点下发版本标签，节点自行从 GitHub 下载并做同样的校验后重启代理。节点只升不降，也不接受主控给出的下载地址。systemd 节点的转发不中断；直跑模式的节点会短暂重启转发实例。
 
 注意事项：
@@ -74,6 +75,8 @@ npm run build                                      # 产物输出 panel/web/
 
 转发内核、systemd 模板与原版 `relay` CLI 保持兼容（`/etc/tcp_pool/relays.conf` 双向同步）。
 
+面板第一次启动、还没有任何规则时，会导入已有的 `relays.conf`。导入前原文件会原样备份为 `relays.conf.pre-panel.bak`（已存在则追加时间戳）；备份失败时面板不导入也不启动。因监听冲突、同名、标签不合法或缺字段没能导入的规则会在启动日志里逐条列出，并写入 `relays.conf.unimported.json`，按清单里的原因改好端口、标签或地址后，可整份粘贴到规则页的“导入 JSON”。演练模式（-dry-run）同样会写备份和清单。
+
 ## UDP 转发与限额
 
 创建规则时可选择仅 TCP、仅 UDP，或同时启用两者。UDP-only 只需填写 UDP 远端端口；TCP 和 UDP 可以使用同一监听端口，也可以分别转发到不同的远端端口。批量添加例如：
@@ -94,12 +97,53 @@ UDP-only 的测活使用同端口 TCP 连接作为参考，不能据此证明 UD
 
 删除节点后会显示“清理中”，主控保留节点身份，等待该节点停止实例并确认清理后再移除。离线节点需重新上线完成清理；旧版节点需升级到 v1.1.0 才能确认。通过 HTTPS 代理访问时，在安装命令中选择公共证书校验；直连自签主控时选择固定源站指纹。
 
+## 多台中转机共用一份转发配置（规则组）
+
+新建或编辑规则时「运行节点」可以多选。选了多台时，面板在每台节点上各建一个实例，组成一个规则组：
+
+- 标签按节点生成：`<标签>-n<节点ID>`（本机为 `<标签>-local`），每个实例的状态、流量和配额仍按节点分别统计。
+- 编辑组里任意一条，目标地址、端口、协议、限速、配额、PROXY protocol、隧道出口、高级参数和备注会同步到全组；勾选新节点会在那台上新建实例，取消勾选会删除那台上的实例。保存前会先校验所有节点（端口冲突、内核能力等），任一台不通过则整组都不改。
+- 启停仍按单个实例操作；删除时可以选「删除这台」或「删除整组」（API：`DELETE /api/rules/<tag>?group=1`）。
+- API 层面：`POST /api/rules` 或 `PUT /api/rules/<tag>` 带 `node_ids` 数组即按规则组处理；不带 `node_ids` 的旧调用行为不变。只改主控，节点无需升级。
+
+## PROXY protocol（传递用户真实 IP）
+
+经中转后落地机看到的来源地址是中转机。规则的「PROXY protocol」选项（关闭 / v1 / v2，默认关闭）让 tcp_pool 在每条 TCP 连接开始转发前，先向落地机写入 PROXY 头：源地址为用户的 IP 和端口，目的地址为中转机接入的本地地址和端口，支持 IPv4 与 IPv6（双栈监听下的 IPv4 用户按 IPv4 发送）。预连接池里的连接在分配给用户之前不写任何字节，分配后立即写头。
+
+- 仅 TCP：UDP 转发不发送 PROXY 头。
+- 落地端需要同时开启接收，例如 v2board 节点配置 `acceptProxyProtocol`（v2node / Xray）。开启后不带头的直连会被拒绝，同一个落地入站要么全部经中转，要么都不开启；落地端未开启时启用此选项，连接会失败。
+- Xray 读取 PROXY 头的超时约 10 秒，开启后预连接最长保留 8 秒（`PRECONNECT_TTL_MS` 超过 8000 时按 8000 处理）。
+- 内核参数为 `PROXY_PROTOCOL=1|2`，面板写入实例配置并下发到节点，实例重启后生效。被控节点需要使用支持该特性的内核（`tcp_pool --version` 含 `proxy_protocol`）；本机或节点为旧内核时面板拒绝开启；单文件客户端会自动换用内嵌的新内核，主控本机内核需重新执行安装脚本更新（在线升级主控不更新内核）。
+
+## TLS 隧道（gost relay+tls 兼容）
+
+规则的「转发方式」可以选「TLS 隧道」，并指定一个出口节点（也是面板管理的被控节点，可以就是落地机本身）。链路为：
+
+```text
+用户 → 中转节点 tcp_pool → 本机隧道客户端（127.0.0.1） → TLS 加密隧道 → 出口节点 → 落地
+```
+
+- **限速、配额、统计照旧**：都由中转节点的 tcp_pool 负责，隧道只负责加密搬运。
+- **真实 IP**：PROXY 头仍由中转节点的 tcp_pool 写出，在隧道里原样传到落地机，落地端 `acceptProxyProtocol` 照常拿到用户真实 IP（v1 / v2，直连和预连接池两种路径都覆盖测试）。
+- **安全**：出口证书由出口节点自己生成，私钥不离开该节点，中转端固定校验证书指纹（防中间人）。每条规则有独立的随机凭据（用户名为规则标签，密码由主控派生，不出现在规则接口里），出口只允许这条凭据连到该规则的落地地址，不能被当开放代理用。
+- **协议**：隧道里跑的是 gost v3 的 relay 协议（CONNECT + 用户名密码），所以两端都能和官方 gost 的 `relay+tls` 互通。编码格式取自 [go-gost/relay](https://github.com/go-gost/relay)（MIT），见 `panel/relayproto.go`。不需要在节点上另外下载 gost。
+- **进程**：隧道是被控端二进制的 `-tunnel <配置>` 运行方式，systemd 节点上是 `relay-tunnel@c-<标签>`（中转）和 `relay-tunnel@server`（出口）单元，代理重启或升级不打断已有连接；无 systemd 时作为代理的子进程运行。出口增减规则时热加载，已有连接不断开。
+
+使用步骤：
+
+1. 中转和出口节点都升级到支持 TLS 隧道的版本（节点上报能力后才可选）。
+2. 「节点」页编辑出口节点：填入口地址（中转节点连它用的 IP 或域名）和「TLS 隧道出口端口」，并在出口机防火墙放行该 TCP 端口。
+3. 新建或编辑规则：运行节点选中转节点，「转发方式」选「TLS 隧道，出口 …」。
+
+限制：只转发 TCP（UDP 请用直连）；中转必须是被控节点，不能是主控本机；出口不能是中转节点自己。规则表里的测活测的是中转到出口隧道端口这一跳。
+
 ## 构建与验证
 
 ```bash
 python3 tests/test_forwarding.py
 python3 tests/test_udp.py             # macOS/Linux：真实 UDP 数据报处理
 python3 tests/test_linux.py           # Linux：真实 TCP/UDP、限速、背压及半关闭
+python3 tests/test_tunnel.py          # Linux：tcp_pool 经 TLS 隧道到落地，校验 PROXY 头（需要 Go 与 openssl）
 cd panel && go test -race ./... && go vet ./...
 cd frontend && npm ci && npm test && npm run typecheck && npm run build
 ```

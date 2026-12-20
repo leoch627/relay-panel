@@ -1,10 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   LayoutDashboard, ArrowLeftRight, Server, Gauge, Users, KeyRound, LogOut, LineChart, Waypoints,
   Menu, Sun, Moon, Monitor, ChevronsUpDown, type LucideIcon,
 } from "lucide-react";
 import { cn, initials } from "@/lib/utils";
-import { api, type User } from "@/api";
+import { api, getSync, subscribeSync, type SyncState, type User } from "@/api";
 import { useHashRoute } from "@/lib/route";
 import type { ThemeApi, ThemePref } from "@/lib/theme";
 import { BrandMark } from "@/components/brand";
@@ -45,6 +45,29 @@ const NAV: { group: string; items: NavItem[] }[] = [
     { key: "users", label: "用户", icon: Users, adminOnly: true },
   ] },
 ];
+
+function SyncIndicator() {
+  const [s, setS] = useState<SyncState>(getSync);
+  const [, tick] = useState(0);
+  useEffect(() => subscribeSync(setS), []);
+  // 每 10 秒重画一次，让"x 秒前"跟着走
+  useEffect(() => { const t = setInterval(() => tick((n) => n + 1), 10000); return () => clearInterval(t); }, []);
+  const stale = s.at > 0 && Date.now() - s.at > 60000;
+  const ok = s.ok && !stale;
+  const label = !s.ok ? "连接中断" : stale ? "同步暂停" : "实时同步";
+  const tip = !s.ok ? `${s.error || "请求失败"}，正在自动重试` : s.at ? `最近一次同步：${Math.max(0, Math.round((Date.now() - s.at) / 1000))} 秒前` : "等待首次同步";
+  return (
+    <Tooltip content={tip}>
+      <div className={cn("mr-2 hidden items-center gap-2 rounded-full border bg-card px-2.5 py-1 text-[11.5px] sm:flex", ok ? "text-muted-foreground" : "border-destructive/30 text-destructive")}>
+        <span className="relative flex h-1.5 w-1.5">
+          {ok && <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-success opacity-70" />}
+          <span className={cn("relative h-1.5 w-1.5 rounded-full", ok ? "bg-success" : "bg-destructive")} />
+        </span>
+        {label}
+      </div>
+    </Tooltip>
+  );
+}
 
 const THEME_ICON: Record<ThemePref, LucideIcon> = { light: Sun, dark: Moon, system: Monitor };
 
@@ -133,7 +156,13 @@ export function Layout({ user, version, theme, onLogout }: { user: User; version
   const currentLabel = NAV.flatMap((g) => g.items).find((n) => n.key === current)?.label;
 
   const logout = async () => { await api("/api/logout", { method: "POST" }).catch(() => {}); onLogout(); };
-  const go = (v: View) => { navigate(v); setMobileOpen(false); window.scrollTo({ top: 0 }); };
+  // v 可以带筛选参数，如 "rules?q=hk-01"
+  const go = (v: string) => {
+    const [view, query = ""] = v.split("?");
+    navigate(view as View, query);
+    setMobileOpen(false);
+    window.scrollTo({ top: 0 });
+  };
   const footer = <UserMenu user={user} theme={theme} onPassword={() => { setMobileOpen(false); setPwOpen(true); }} onLogout={logout} />;
   const ThemeIcon = THEME_ICON[theme.resolved === "dark" ? "dark" : "light"];
 
@@ -162,10 +191,7 @@ export function Layout({ user, version, theme, onLogout }: { user: User; version
             <span className="truncate font-medium">{currentLabel}</span>
           </div>
           <div className="ml-auto flex items-center gap-1.5">
-            <div className="mr-2 hidden items-center gap-2 rounded-full border bg-card px-2.5 py-1 text-[11.5px] text-muted-foreground sm:flex">
-              <span className="relative flex h-1.5 w-1.5"><span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-success opacity-70" /><span className="relative h-1.5 w-1.5 rounded-full bg-success" /></span>
-              实时同步
-            </div>
+            <SyncIndicator />
             <Tooltip content={theme.resolved === "dark" ? "切换到浅色" : "切换到深色"}>
               <Button variant="ghost" size="icon-sm" onClick={() => theme.setTheme(theme.resolved === "dark" ? "light" : "dark")}>
                 <ThemeIcon /><span className="sr-only">切换主题</span>
@@ -175,7 +201,7 @@ export function Layout({ user, version, theme, onLogout }: { user: User; version
         </header>
 
         <main className="mx-auto w-full max-w-[1400px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
-          {current === "dashboard" && <Dashboard isAdmin={admin} onNavigate={(v) => go(v as View)} />}
+          {current === "dashboard" && <Dashboard isAdmin={admin} onNavigate={go} />}
           {current === "traffic" && <Traffic />}
           {current === "rules" && <Rules isAdmin={admin} />}
           {current === "topology" && <Topology />}

@@ -31,8 +31,8 @@ export function Dashboard({ isAdmin, onNavigate }: { isAdmin: boolean; onNavigat
     const items: Attention[] = [];
     for (const r of rules || []) {
       const st = ruleState(r);
-      if (st.label === "超出配额") items.push({ key: `q-${r.tag}`, tone: "destructive", icon: Database, title: `${r.tag} 已达流量配额`, desc: "实例已自动停机，可编辑配额后重新启动", to: "rules" });
-      else if (st.group === "issue" && st.label !== "节点离线") items.push({ key: `s-${r.tag}`, tone: st.tone === "destructive" ? "destructive" : "warning", icon: AlertTriangle, title: `${r.tag} ${st.label}`, desc: `${r.node_name} · 监听 :${r.listen_port}`, to: "rules" });
+      if (st.label === "超出配额") items.push({ key: `q-${r.tag}`, tone: "destructive", icon: Database, title: `${r.tag} 已达流量配额`, desc: "实例已自动停机，可编辑配额后重新启动", to: `rules?q=${encodeURIComponent(r.tag)}` });
+      else if (st.group === "issue" && st.label !== "节点离线") items.push({ key: `s-${r.tag}`, tone: st.tone === "destructive" ? "destructive" : "warning", icon: AlertTriangle, title: `${r.tag} ${st.label}`, desc: `${r.node_name} · 监听 :${r.listen_port}`, to: `rules?q=${encodeURIComponent(r.tag)}` });
       else if (r.probe && !r.probe.ok && !r.probe.soft && (r.desired_state || "running") === "running") items.push({ key: `p-${r.tag}`, tone: "warning", icon: Timer, title: `${r.tag} 落地探测失败`, desc: `${r.remote_host} 不可达${r.probe.err ? `：${r.probe.err}` : ""}`, to: "topology" });
     }
     for (const n of nodes || []) {
@@ -40,6 +40,14 @@ export function Dashboard({ isAdmin, onNavigate }: { isAdmin: boolean; onNavigat
     }
     return items;
   }, [rules, nodes]);
+
+  // 用实例真实状态计数：期望运行但节点离线、启动失败的不算"运行中"
+  const ruleCounts = useMemo(() => {
+    if (!rules) return null;
+    const c = { running: 0, stopped: 0, issue: 0 };
+    for (const r of rules) c[ruleState(r).group]++;
+    return c;
+  }, [rules]);
 
   const topRules = useMemo(() => [...(traffic?.rows || [])].sort((a, b) => b.up + b.down - (a.up + a.down)).slice(0, 5), [traffic]);
 
@@ -49,7 +57,11 @@ export function Dashboard({ isAdmin, onNavigate }: { isAdmin: boolean; onNavigat
   const memPct = m?.mem_total ? (memUsed / m.mem_total) * 100 : 0;
   const load = (m?.load_avg || "").split(/\s+/).filter(Boolean);
   const t = d.tuning;
-  const runPct = d.rules_total ? (d.rules_running / d.rules_total) * 100 : 0;
+  const running = ruleCounts ? ruleCounts.running : d.rules_running;
+  const runPct = d.rules_total ? (running / d.rules_total) * 100 : 0;
+  const ruleHint = ruleCounts
+    ? [ruleCounts.issue && `${ruleCounts.issue} 条异常`, ruleCounts.stopped && `${ruleCounts.stopped} 条已停止`].filter(Boolean).join(" · ") || "全部正常运行"
+    : `${d.rules_stopped} 条已停止`;
   const total24 = traffic ? traffic.totals.up + traffic.totals.down : null;
   const topMax = Math.max(1, ...topRules.map((r) => r.up + r.down));
 
@@ -63,7 +75,7 @@ export function Dashboard({ isAdmin, onNavigate }: { isAdmin: boolean; onNavigat
       <ErrorBanner message={error} />
 
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <StatCard icon={ArrowLeftRight} label="转发规则" value={<>{d.rules_running}<span className="ml-1 text-base font-normal text-muted-foreground">/ {d.rules_total}</span></>} hint={`${d.rules_stopped} 条已停止`}>
+        <StatCard icon={ArrowLeftRight} label="运行中的转发" value={<>{running}<span className="ml-1 text-base font-normal text-muted-foreground">/ {d.rules_total}</span></>} hint={ruleHint}>
           <Meter value={runPct} tone="primary" className="mt-3" />
         </StatCard>
         <StatCard icon={Server} accent="success" label="在线节点" value={<>{d.nodes_online}<span className="ml-1 text-base font-normal text-muted-foreground">/ {d.nodes_total}</span></>}

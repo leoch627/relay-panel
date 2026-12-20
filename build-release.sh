@@ -17,8 +17,14 @@ for arch in amd64 arm64 armv7; do
     CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" GOARM=7 go build -C panel -trimpath -ldflags="-s -w" -o "$out_dir/relay-panel-linux-$arch" .
 done
 
-# Build Linux cores with the matching compiler, never the host compiler on macOS.
-if [ "$(uname -s)" = Linux ]; then
+# Installer fallback cores: prefer fully static musl builds (zig), which run on any
+# glibc/musl distro and every arch; otherwise use the matching host/cross gcc.
+if command -v zig >/dev/null 2>&1; then
+    for target in 'x86_64-linux-musl amd64' 'aarch64-linux-musl arm64' 'arm-linux-musleabihf armv7'; do
+        read -r triple arch <<< "$target"
+        zig cc -target "$triple" -O2 -pthread -Wall -Wextra -Wshadow -Wformat=2 -s -o "$out_dir/tcp_pool-linux-$arch" tcp_pool.c
+    done
+elif [ "$(uname -s)" = Linux ]; then
     case "$(uname -m)" in
         x86_64|amd64) native_arch=amd64 ;;
         aarch64|arm64) native_arch=arm64 ;;

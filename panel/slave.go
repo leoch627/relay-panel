@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -44,6 +45,10 @@ type Slave struct {
 	updater        *Updater
 	upgradeMu      sync.Mutex
 	upgrade        slaveUpgrade
+	tunnelMgr      RuleRunner      // 隧道进程：systemd 单元 relay-tunnel@ 或直跑子进程
+	tunnelProc     *ProcessManager // 直跑模式非 nil
+	tunnelFP       string          // 本机出口证书指纹
+	unitDir        string
 }
 
 // slaveUpgrade 记录在线升级的进度。下载在后台进行，不阻塞配置拉取与配额巡检；
@@ -62,6 +67,7 @@ type slaveState struct {
 	QuotaResets map[string]int64     `json:"quota_resets,omitempty"`
 	Rules       []nodeRulePayload    `json:"rules,omitempty"` // last pull, also used for offline quota checks
 	KernelHash  string               `json:"kernel_hash,omitempty"`
+	Tunnels     map[string]string    `json:"tunnels,omitempty"` // 隧道名 -> 已应用配置的摘要
 }
 
 type quotaStop struct {
@@ -86,6 +92,7 @@ func NewSlave(masterURL, nodeKey string, run *Runner, p Paths, tlsCfg *tls.Confi
 		probeResults: map[string]*ProbeResult{},
 		probe:        probeOne,
 		updater:      NewUpdater(run.DryRun, true),
+		unitDir:      "/etc/systemd/system",
 	}
 	if direct {
 		s.proc = NewProcessManager(run, p)
@@ -96,6 +103,10 @@ func NewSlave(masterURL, nodeKey string, run *Runner, p Paths, tlsCfg *tls.Confi
 	return s
 }
 
+// kernelFeatureProxyProtocol 是 tcp_pool --version 中表示支持 PROXY protocol 的特性标记，
+// 同时意味着支持此前所有特性（udp_rate_limit 等）。
+const kernelFeatureProxyProtocol = "proxy_protocol"
+
 // EnsureEmbeddedTCPPool 单文件客户端自解压：内嵌 musl 静态 tcp_pool 覆盖安装
 // （缺失、无法运行或版本缺少新特性时）。非内嵌构建为空操作。
 func (s *Slave) EnsureEmbeddedTCPPool() error {
@@ -104,7 +115,7 @@ func (s *Slave) EnsureEmbeddedTCPPool() error {
 	}
 	needWrite := true
 	if out, _, err := s.run.Run(s.binPath, "--version"); err == nil {
-		if strings.Contains(out, "udp_rate_limit") {
+		if strings.Contains(out, kernelFeatureProxyProtocol) {
 			needWrite = false //已有可用版本
 		}
 	}
@@ -115,19 +126,20 @@ func (s *Slave) EnsureEmbeddedTCPPool() error {
 	if err := writeFileAtomic(s.binPath, embeddedTCPPool, 0o755); err != nil {
 		return fmt.Errorf("写入 %s 失败: %w", s.binPath, err)
 	}
-	if out, _, err := s.run.Run(s.binPath, "--version"); err != nil || !strings.Contains(out, "udp_rate_limit") {
+	if out, _, err := s.run.Run(s.binPath, "--version"); err != nil || !strings.Contains(out, kernelFeatureProxyProtocol) {
 		return fmt.Errorf("内嵌 tcp_pool 无法在本机运行（%v）", err)
 	}
 	return nil
 }
 
 type pullResponse struct {
-	NodeID    int64             `json:"node_id"`
-	Interval  int               `json:"interval"`
-	Rules     []nodeRulePayload `json:"rules"`
-	Error     string            `json:"error"`
-	Deleting  bool              `json:"deleting"`
-	UpgradeTo string            `json:"upgrade_to"` // 主控要求升级到的版本标签
+	NodeID    int64              `json:"node_id"`
+	Interval  int                `json:"interval"`
+	Rules     []nodeRulePayload  `json:"rules"`
+	Error     string             `json:"error"`
+	Deleting  bool               `json:"deleting"`
+	UpgradeTo string             `json:"upgrade_to"` // 主控要求升级到的版本标签
+	Tunnel    *nodeTunnelPayload `json:"tunnel"`     // 本节点要跑的隧道客户端/服务端
 }
 
 func (s *Slave) request(method, path string, body any, out any) error {
@@ -182,6 +194,14 @@ func (s *Slave) loadState() slaveState {
 	}
 	if st.QuotaResets == nil {
 		st.QuotaResets = map[string]int64{}
+	}
+	if st.Tunnels == nil {
+		st.Tunnels = map[string]string{}
+	}
+	for name := range st.Tunnels {
+		if !tunnelNameRe.MatchString(name) {
+			delete(st.Tunnels, name)
+		}
 	}
 	// 旧版本可能把未经校验的标签写进了状态文件，加载时一并丢弃
 	for tag := range st.Applied {
@@ -431,6 +451,13 @@ func (s *Slave) enforceQuotas(pr *pullResponse, state *slaveState) (map[string]*
 }
 
 func nodeProbeTarget(r nodeRulePayload) (string, int, bool, bool) {
+	if r.Probe != "" {
+		host, port, err := net.SplitHostPort(r.Probe)
+		if p, perr := strconv.Atoi(port); err == nil && perr == nil && validPort(p) && host != "" {
+			return host, p, false, true
+		}
+		return "", 0, false, false
+	}
 	parsed := &Rule{EnableTCP: true, EnableUDP: true}
 	for _, line := range strings.Split(r.Env, "\n") {
 		kv := strings.SplitN(line, "=", 2)
@@ -512,6 +539,16 @@ func (s *Slave) Run() {
 	if err := s.EnsureEmbeddedTCPPool(); err != nil {
 		log.Printf("[slave] %v", err)
 	}
+	if self, err := os.Executable(); err == nil {
+		s.setupTunnels(self)
+	} else {
+		log.Printf("[slave] 找不到自身路径，TLS 隧道不可用: %v", err)
+	}
+	if fp, err := s.ensureTunnelCert(); err != nil {
+		log.Printf("[slave] %v", err)
+	} else {
+		s.tunnelFP = fp
+	}
 	st := s.loadState()
 	if s.refreshKernelState(&st) {
 		s.saveState(st)
@@ -549,10 +586,14 @@ func (s *Slave) Run() {
 			if s.reconcile(&pr, &st) {
 				changed = true
 			}
+			if s.reconcileTunnels(pr.Tunnel, &st) {
+				changed = true
+			}
 			if changed {
 				s.saveState(st)
 			}
 			s.ensureRunning(&pr, &st)
+			s.ensureTunnelsAlive(&st)
 			report := map[string]any{
 				"machine":          ReadMachineInfo(),
 				"tcp_pool_version": tcpVer,
@@ -560,15 +601,30 @@ func (s *Slave) Run() {
 				"statuses":         s.collectStatuses(&pr, &st),
 				"stats":            stats,
 				"probes":           s.probeRemotes(&pr),
-				"cleanup_complete": pr.Deleting && len(pr.Rules) == 0 && len(st.Applied) == 0,
+				"cleanup_complete": pr.Deleting && len(pr.Rules) == 0 && len(st.Applied) == 0 && len(st.Tunnels) == 0,
 				"error":            "",
+				"upgrade_error":    s.upgradeError(),
+				"features":         s.features(),
+				"tunnels":          s.tunnelStatuses(&st),
+			}
+			if s.tunnelFP != "" {
+				report["tunnel_fingerprint"] = s.tunnelFP
 			}
 			if rerr := s.request("POST", "/api/node/report", report, nil); rerr != nil {
 				log.Printf("[slave] 上报失败: %v", rerr)
 			}
+			s.checkUpgrade(pr.UpgradeTo)
 		}
 		time.Sleep(interval)
 	}
+}
+
+// features 是上报给主控的能力标记；主控据此决定能否在本节点上启用新功能。
+func (s *Slave) features() []string {
+	if s.tunnelMgr == nil || (s.tunnelFP == "" && !s.run.DryRun) {
+		return []string{}
+	}
+	return []string{nodeFeatureTLSTunnel}
 }
 
 func (s *Slave) upgradeError() string {
@@ -643,6 +699,9 @@ func (s *Slave) applyUpgrade(tmp string) {
 	log.Printf("[slave] 新版本已安装，重新启动代理")
 	if s.proc != nil {
 		s.proc.StopAll() // 直跑实例随代理重启；systemd 实例不受影响
+	}
+	if s.tunnelProc != nil {
+		s.tunnelProc.StopAll()
 	}
 	if err := s.updater.restart(); err != nil {
 		// 仍在运行旧代码；直跑实例由下一轮 ensureRunning 拉起

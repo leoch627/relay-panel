@@ -9,19 +9,22 @@ permissions:
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
+    # 自建 runner：fork 来的 PR 不在本机跑
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - name: Build relay
         run: gcc -O2 -pthread -Wall -Wextra -Wshadow -Wformat=2 -o /tmp/tcp_pool tcp_pool.c
       - name: Version feature probe
-        run: /tmp/tcp_pool --version | grep -q "enable_tcp" && /tmp/tcp_pool --version | grep -q "udp_rate_limit"
+        run: /tmp/tcp_pool --version | grep -q "enable_tcp" && /tmp/tcp_pool --version | grep -q "udp_rate_limit" && /tmp/tcp_pool --version | grep -q "proxy_protocol"
       - name: Fault injection with sanitizers
         run: |
           python3 tests/test_forwarding.py
           python3 tests/test_udp.py
           python3 tests/test_panel_install.py
+          python3 tests/test_relay_cli.py
       - name: Real TCP backpressure and half-close tests
         run: python3 tests/test_linux.py
       - name: relays.conf parser regression (incl. ENABLE_TCP/UDP)
@@ -48,6 +51,15 @@ jobs:
           ENABLE_TCP=0
           ENABLE_UDP=1
           RATE_LIMIT_KBPS=64
+
+          [PP]
+          LOCAL_IP=0.0.0.0
+          LOCAL_PORT=30002
+          REMOTE_IP=5.6.7.8
+          REMOTE_TCP_PORT=443
+          ENABLE_TCP=1
+          ENABLE_UDP=0
+          PROXY_PROTOCOL=2
           CONF
           sed -i 's|SRC="/etc/tcp_pool/relays.conf"|SRC="/tmp/tp/relays.conf"|; s|DST="/etc/tcp_pool"|DST="/tmp/tp"|' /tmp/tcp-pool-parse
           bash /tmp/tcp-pool-parse
@@ -57,10 +69,14 @@ jobs:
           grep -q '^ENABLE_TCP=0$' /tmp/tp/V6UDP.conf
           grep -q '^RATE_LIMIT_KBPS=64$' /tmp/tp/V6UDP.conf
           grep -q '^STATS_FILE=/run/tcp-pool/V6UDP.stats.json$' /tmp/tp/V6UDP.conf
+          grep -q '^PROXY_PROTOCOL=2$' /tmp/tp/PP.conf
+          ! grep -q '^PROXY_PROTOCOL=' /tmp/tp/HK.conf
           echo "parser regression passed"
 
   panel:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
+    # 自建 runner：fork 来的 PR 不在本机跑
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -78,9 +94,11 @@ jobs:
           go vet ./...
           go test -race ./...
           go build ./...
+      - name: TLS tunnel end-to-end (tcp_pool → tunnel → exit → landing, PROXY header)
+        run: python3 tests/test_tunnel.py
 
   dist:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 20
     needs: [linux, panel]
     if: github.ref_type == 'tag' || github.ref == 'refs/heads/main'
@@ -90,8 +108,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install cross toolchains
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf file
+          # 自建 runner 上预装即可跳过；缺了才用 sudo 装
+          if command -v aarch64-linux-gnu-gcc >/dev/null && command -v arm-linux-gnueabihf-gcc >/dev/null && command -v file >/dev/null; then
+            echo "cross toolchains already installed"
+          else
+            sudo apt-get update
+            sudo apt-get install -y gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf file
+          fi
       - uses: mlugg/setup-zig@v1
         with:
           version: 0.13.0
@@ -144,13 +167,15 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+      # 账单锁下 Actions 产物存储配额为 0，上传失败不影响发版
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: dist-binaries
           path: dist/*
 
   docker:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 20
     needs: [linux, panel]
     # 主分支发布 edge；vX.Y.Z 标签发布对应版本号与 latest
@@ -161,6 +186,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
+      # 自建 runner：构建缓存放本机目录，不用 GitHub Actions 缓存（账单锁下不可用）
+      - name: Locate local buildx cache
+        run: |
+          echo "BUILDX_CACHE=$HOME/.cache/buildx/${GITHUB_REPOSITORY#*/}" >> "$GITHUB_ENV"
+          mkdir -p "$HOME/.cache/buildx"
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -181,5 +211,10 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=local,src=${{ env.BUILDX_CACHE }}
+          cache-to: type=local,dest=${{ env.BUILDX_CACHE }}-new,mode=max
+      - name: Rotate local buildx cache
+        if: success()
+        run: |
+          rm -rf "$BUILDX_CACHE"
+          mv "$BUILDX_CACHE-new" "$BUILDX_CACHE"

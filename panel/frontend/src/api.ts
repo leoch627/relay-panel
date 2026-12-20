@@ -8,10 +8,21 @@ export interface Rule {
   remote_tcp_port: number; remote_udp_port: number; enable_tcp: boolean; enable_udp: boolean;
   advanced?: Record<string, number>; remark: string; node_id: number; desired_state: string;
   rate_limit_kbps: number; traffic_quota_bytes: number; over_quota: boolean;
+  /** PROXY protocol：0 关闭，1 = v1，2 = v2；仅 TCP 生效（旧数据可能缺省） */
+  proxy_protocol?: number;
+  /** TLS 隧道出口节点 ID，0 或缺省表示直连落地 */
+  tunnel_exit_id?: number;
+  tunnel_local_port?: number;
+  /** 规则组：同组规则是同一份转发配置在多台节点上的实例，编辑时一起同步 */
+  group?: string;
+  /** 隧道展示信息：出口节点名与中转端隧道客户端状态（active / inactive / waiting / unknown） */
+  tunnel?: { exit_name: string; active: string } | null;
   status: UnitStatus; stats: RuleStats; probe?: ProbeResult | null; owner: string; node_name: string; my_rule: boolean;
 }
 export interface NodeInfo {
-  id: number; name: string; key?: string; online: boolean; deleting?: boolean; last_seen: string; rule_count: number;
+  id: number; name: string; key?: string; online: boolean; deleting?: boolean; last_seen: string; rule_count: number; address?: string;
+  /** 作为 TLS 隧道出口时的监听端口，0 表示不当出口；tunnel_ready 表示节点已上报隧道证书 */
+  tunnel_port?: number; tunnel_ready?: boolean;
   report: { at: string; machine: MachineInfo; tcp_pool: string; panel: string; statuses: Record<string, UnitStatus>; stats?: Record<string, RuleStats> };
 }
 export interface MachineInfo { kernel?: string; hostname?: string; os?: string; cpu_cores?: number; load_avg?: string; mem_total?: number; mem_avail?: number }
@@ -42,15 +53,34 @@ export interface UpdateInfo {
 }
 
 let onUnauthorized: (() => void) | null = null;
+
+// 顶栏"实时同步"指示：记录最近一次请求是否连上了主控，而不是永远显示绿色
+export interface SyncState { ok: boolean; at: number; error?: string }
+let syncState: SyncState = { ok: true, at: 0 };
+const syncListeners = new Set<(s: SyncState) => void>();
+function setSync(next: SyncState) {
+  if (next.ok === syncState.ok && next.error === syncState.error && next.at - syncState.at < 1000) return;
+  syncState = next;
+  syncListeners.forEach((fn) => fn(next));
+}
+export function getSync() { return syncState; }
+export function subscribeSync(fn: (s: SyncState) => void) { syncListeners.add(fn); return () => { syncListeners.delete(fn); }; }
 export function setOnUnauthorized(fn: () => void) { onUnauthorized = fn; }
 
 export async function api<T = any>(path: string, opts: { method?: string; body?: any; signal?: AbortSignal } = {}): Promise<T> {
-  const res = await fetch(path, {
-    method: opts.method || (opts.body ? "POST" : "GET"),
-    headers: opts.body ? { "Content-Type": "application/json" } : undefined,
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
-    signal: opts.signal,
-  });
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method: opts.method || (opts.body ? "POST" : "GET"),
+      headers: opts.body ? { "Content-Type": "application/json" } : undefined,
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+      signal: opts.signal,
+    });
+  } catch (e) {
+    if (!opts.signal?.aborted) setSync({ ok: false, at: Date.now(), error: "连不上主控" });
+    throw e;
+  }
+  setSync(res.status >= 502 ? { ok: false, at: Date.now(), error: `主控返回 ${res.status}` } : { ok: true, at: Date.now() });
   const data = await res.json().catch(() => ({}) as any);
   if (res.status === 401) {
     if (onUnauthorized) onUnauthorized();

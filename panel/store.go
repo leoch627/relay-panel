@@ -46,11 +46,15 @@ type Rule struct {
 	OwnerID           int64          `json:"owner_id"`
 	Remark            string         `json:"remark"`
 	NodeID            int64          `json:"node_id"`
-	DesiredState      string         `json:"desired_state"`       // running | stopped
-	RateLimitKBps     int            `json:"rate_limit_kbps"`     //实例限速 KB/s，0不限
-	TrafficQuotaBytes int64          `json:"traffic_quota_bytes"` //流量配额字节，0不限
-	OverQuota         bool           `json:"over_quota"`          //已超配额被自动停机
-	QuotaReset        int64          `json:"quota_reset"`         //显式启动时重置配额停机状态
+	DesiredState      string         `json:"desired_state"`               // running | stopped
+	RateLimitKBps     int            `json:"rate_limit_kbps"`             //实例限速 KB/s，0不限
+	ProxyProtocol     int            `json:"proxy_protocol"`              //PROXY protocol：0关闭 1=v1 2=v2，仅 TCP；老数据缺省为关闭
+	TrafficQuotaBytes int64          `json:"traffic_quota_bytes"`         //流量配额字节，0不限
+	OverQuota         bool           `json:"over_quota"`                  //已超配额被自动停机
+	QuotaReset        int64          `json:"quota_reset"`                 //显式启动时重置配额停机状态
+	TunnelExitID      int64          `json:"tunnel_exit_id,omitempty"`    //TLS 隧道出口节点，0 表示直连落地
+	TunnelLocalPort   int            `json:"tunnel_local_port,omitempty"` //中转节点上隧道客户端的回环端口，由面板分配
+	Group             string         `json:"group,omitempty"`             //规则组：同组规则在多台节点上跑同一份转发配置，编辑时一起同步
 	CreatedAt         time.Time      `json:"created_at"`
 	UpdatedAt         time.Time      `json:"updated_at"`
 }
@@ -67,6 +71,7 @@ type state struct {
 	Nodes      []*Node            `json:"nodes"`
 	Rules      []*Rule            `json:"rules"`
 	Sessions   map[string]Session `json:"sessions"`
+	TunnelKey  string             `json:"tunnel_key,omitempty"` //派生各条隧道凭据的主密钥，只存在主控
 }
 
 type Store struct {
@@ -87,7 +92,7 @@ func LoadStore(path string) (*Store, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		s.st = state{NextUserID: 1, NextNodeID: 1, Sessions: map[string]Session{}}
-		return s, nil
+		return s, s.ensureTunnelKeyLocked()
 	}
 	if err != nil {
 		return nil, err
@@ -103,6 +108,14 @@ func LoadStore(path string) (*Store, error) {
 	}
 	if s.st.NextNodeID == 0 {
 		s.st.NextNodeID = 1
+	}
+	if s.st.TunnelKey == "" {
+		if err := s.ensureTunnelKeyLocked(); err != nil {
+			return nil, err
+		}
+		if err := s.saveLocked(); err != nil {
+			return nil, err
+		}
 	}
 	return s, nil
 }
@@ -561,6 +574,12 @@ func (s *Store) upsertRuleLocked(r *Rule) error {
 			return fmt.Errorf("监听地址和协议已被规则 %s 占用", x.Tag)
 		}
 	}
+	if err := s.prepareTunnelLocked(r); err != nil {
+		return err
+	}
+	if msg := s.tunnelPortClashLocked(r); msg != "" {
+		return errors.New(msg)
+	}
 	now := time.Now()
 	if r.DesiredState == "" {
 		r.DesiredState = "running"
@@ -593,6 +612,27 @@ func (s *Store) upsertRuleLocked(r *Rule) error {
 		return err
 	}
 	return nil
+}
+
+// SetRuleGroup 只修改规则的组名，不推进 UpdatedAt（节点按它判断是否重启实例）。
+// from 用于防止与并发编辑互相覆盖。
+func (s *Store) SetRuleGroup(tag, from, to string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, x := range s.st.Rules {
+		if x.Tag == tag {
+			if x.Group != from {
+				return fmt.Errorf("规则 %s 的分组已被修改，请刷新后重试", tag)
+			}
+			x.Group = to
+			if err := s.saveLocked(); err != nil {
+				x.Group = from
+				return err
+			}
+			return nil
+		}
+	}
+	return ErrNotFound
 }
 
 // SetRuleDesiredState 设置期望状态并推进版本（被控节点按版本变化感知重启）。
@@ -647,7 +687,8 @@ func rulesConflict(a, b *Rule) bool {
 	if !(a.EnableTCP && b.EnableTCP || a.EnableUDP && b.EnableUDP) {
 		return false
 	}
-	return a.ListenIP == b.ListenIP || a.ListenIP == "::" || b.ListenIP == "::" ||
+	// 按解析后的 IP 比较，同一个 IPv6 地址的不同写法（::1 与 0:0:0:0:0:0:0:1）也算同一个监听
+	return sameIP(a.ListenIP, b.ListenIP) || isAnyV6(a.ListenIP) || isAnyV6(b.ListenIP) ||
 		(!isIPv6(a.ListenIP) && !isIPv6(b.ListenIP) && (isWildcardIP(a.ListenIP) || isWildcardIP(b.ListenIP)))
 }
 
@@ -662,7 +703,9 @@ func (s *Store) PortInUse(rule *Rule, ignoreTag string) bool {
 			return true
 		}
 	}
-	return false
+	probe := *rule
+	probe.Tag = ignoreTag
+	return s.tunnelPortClashLocked(&probe) != ""
 }
 
 // RulesOnNode 返回某节点名下的全部规则（删除节点时级联）。

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"embed"
@@ -11,9 +12,11 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -26,8 +29,15 @@ func importRelays(path string) []*Rule {
 	if err != nil {
 		return nil
 	}
+	rules, _ := parseRelays(data)
+	return rules
+}
+
+// parseRelays 解析 relays.conf 内容，返回可导入的规则，以及标签不合法或缺关键字段、无法导入的分节名。
+func parseRelays(data []byte) ([]*Rule, []string) {
 	var rules []*Rule
 	var cur *Rule
+	var incomplete []string
 	for _, raw := range strings.Split(string(data), "\n") {
 		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
@@ -37,6 +47,7 @@ func importRelays(path string) []*Rule {
 			tag := line[1 : len(line)-1]
 			if !tagRe.MatchString(tag) {
 				cur = nil
+				incomplete = append(incomplete, tag) //面板不接受的标签名，原文在备份里
 				continue
 			}
 			cur = &Rule{EnableTCP: true, EnableUDP: true, Advanced: map[string]int{}}
@@ -75,6 +86,10 @@ func importRelays(path string) []*Rule {
 			if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 10000000 {
 				cur.RateLimitKBps = n
 			}
+		case "PROXY_PROTOCOL":
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 2 {
+				cur.ProxyProtocol = n
+			}
 		default:
 			if _, ok := advancedSpec[k]; ok {
 				if n, err := strconv.Atoi(v); err == nil {
@@ -91,10 +106,13 @@ func importRelays(path string) []*Rule {
 			if r.RemoteUDPPort == 0 {
 				r.RemoteUDPPort = r.RemoteTCPPort
 			}
+			r.ProxyProtocol = ruleProxyProtocol(r) //UDP-only 规则不保留无效设置，导出后可正常恢复
 			out = append(out, r)
+		} else {
+			incomplete = append(incomplete, r.Tag)
 		}
 	}
-	return out
+	return out, incomplete
 }
 
 func main() {
@@ -122,8 +140,18 @@ func main() {
 		tcpoolBin     = flag.String("tcpool-bin", "", "被控模式：tcp_pool 二进制路径（默认 /root/tcp_pool）")
 		selfInstall   = flag.Bool("self-install", false, "被控模式：自安装（解压内嵌 tcp_pool + 注册自启动服务）后退出")
 		showVersion   = flag.Bool("version", false, "打印版本信息")
+		tunnelConf    = flag.String("tunnel", "", "TLS 隧道进程：按配置文件运行隧道客户端或出口服务端（由被控代理管理）")
 	)
 	flag.Parse()
+
+	if *tunnelConf != "" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := RunTunnel(ctx, *tunnelConf); err != nil {
+			log.Fatalf("[tunnel] %v", err)
+		}
+		return
+	}
 
 	if *showVersion {
 		embed := "无"
@@ -163,7 +191,7 @@ func main() {
 		}
 		if !*dryRun {
 			if !direct {
-				_ = writeFileAtomic("/etc/systemd/system/tcp-pool@.service", []byte(serviceTemplateFor(paths)), 0o644)
+				ensureServiceTemplate(run, "/etc/systemd/system/tcp-pool@.service", paths)
 			}
 			_ = os.MkdirAll(paths.ConfDir, 0o755)
 			_ = os.MkdirAll(filepath.Dir("/etc/relay-panel/slave-state.json"), 0o700)
@@ -223,34 +251,18 @@ func main() {
 	sd := NewSystemdManager(run, paths)
 	tuner := NewTuner(run, paths)
 
-	// 老配置迁移：面板里还没有任何规则时，导入既有 relays.conf
-	if len(store.ListRules(0, true)) == 0 {
-		if imported := importRelays(paths.RelaysConf); len(imported) > 0 {
-			var owner int64
-			if users := store.ListUsers(); len(users) > 0 {
-				for _, u := range users {
-					if u.IsAdmin {
-						owner = u.ID
-						break
-					}
-				}
-				if owner == 0 {
-					owner = users[0].ID
-				}
-			}
-			for _, r := range imported {
-				r.OwnerID = owner
-				if err := store.UpsertRule(r); err != nil {
-					log.Printf("导入转发 %s 失败: %v", r.Tag, err)
-				}
-			}
-			log.Printf("已从 %s 导入 %d 条既有转发", paths.RelaysConf, len(imported))
-		}
+	// 老配置迁移：面板里还没有任何规则时，导入既有 relays.conf。
+	// 导入前先备份原文件；没导进去的规则另存一份，不随后面的镜像重写丢掉。
+	mig, err := migrateRelays(store, paths.RelaysConf, time.Now())
+	if err != nil {
+		// 备份不了就不导入、不启动：继续启动会用面板镜像重写 relays.conf，原有规则就没了
+		log.Fatalf("%v；为避免覆盖原有转发规则，面板不启动。修复目录权限或磁盘空间后重启，或先把 %s 移到别处", err, paths.RelaysConf)
 	}
+	mig.Log(paths.RelaysConf)
 
 	if !*dryRun {
 		// 确保 systemd 模板存在（与原版安装脚本相同路径）
-		_ = writeFileAtomic("/etc/systemd/system/tcp-pool@.service", []byte(serviceTemplateFor(paths)), 0o644)
+		ensureServiceTemplate(run, "/etc/systemd/system/tcp-pool@.service", paths)
 		_ = os.MkdirAll(paths.ConfDir, 0o755)
 		if err := sd.SyncAll(store.ListRules(0, true)); err != nil {
 			log.Printf("启动同步配置失败: %v", err)
@@ -283,7 +295,8 @@ func main() {
 		log.Printf("TLS 未启用（PANEL_TLS=0），节点通信为明文 HTTP")
 	}
 
-	api := &API{store: store, sd: sd, tuner: tuner, run: run, tls: tlsCfg, updater: NewUpdater(*dryRun, false)}
+	api := &API{store: store, sd: sd, tuner: tuner, run: run, tls: tlsCfg, updater: NewUpdater(*dryRun, false),
+		autoNodeUpgrade: !*dryRun && os.Getenv("PANEL_NODE_AUTO_UPGRADE") != "0"}
 	// 流量采样器（主控汇总本机 + 各节点上报的计数差量）
 	sampleInterval := 60 * time.Second
 	if v := os.Getenv("PANEL_SAMPLE_INTERVAL"); v != "" {

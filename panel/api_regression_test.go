@@ -26,6 +26,7 @@ func testAPI(t *testing.T) (*API, *http.ServeMux, string) {
 	paths := DefaultPaths()
 	paths.ConfDir = filepath.Join(d, "conf")
 	paths.RelaysConf = filepath.Join(d, "conf", "relays.conf")
+	paths.RelayParser = filepath.Join(d, "tcp-pool-parse")
 	log := filepath.Join(d, "commands.log")
 	if err := os.WriteFile(filepath.Join(d, "systemctl"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_COMMAND_LOG\"\n"), 0700); err != nil {
 		t.Fatal(err)
@@ -244,6 +245,37 @@ func TestUDPOnlyAndSeparateProtocolsCanSharePort(t *testing.T) {
 	udp.ListenIP = "0.0.0.0"
 	if w = testCall(t, mux, "POST", "/api/rules", udp); w.Code != 409 {
 		t.Fatalf("wildcard UDP conflict accepted: %d", w.Code)
+	}
+}
+
+func TestIPv6ListenAliasesConflict(t *testing.T) {
+	a, mux, _ := testAPI(t)
+	first := testRule("v6a", 1)
+	first.ListenIP = "::1"
+	first.ListenPort = 28001
+	if err := a.store.CreateRule(first); err != nil {
+		t.Fatal(err)
+	}
+	alias := *first
+	alias.Tag = "v6b"
+	alias.ListenIP = "0:0:0:0:0:0:0:1"
+	if w := testCall(t, mux, "POST", "/api/rules", alias); w.Code != 409 {
+		t.Fatalf("expanded IPv6 alias accepted: %d %s", w.Code, w.Body.String())
+	}
+	other := alias
+	other.Tag = "v6c"
+	other.ListenIP = "2001:db8:0:0:0:0:0:2"
+	if w := testCall(t, mux, "POST", "/api/rules", other); w.Code != 200 {
+		t.Fatalf("distinct IPv6 rejected: %d %s", w.Code, w.Body.String())
+	}
+	if got := a.store.GetRule("v6c").ListenIP; got != "2001:db8::2" {
+		t.Fatalf("listen IP not canonicalized: %q", got)
+	}
+	wild := alias
+	wild.Tag = "v6d"
+	wild.ListenIP = "0:0::0"
+	if w := testCall(t, mux, "POST", "/api/rules", wild); w.Code != 409 {
+		t.Fatalf("expanded :: accepted: %d", w.Code)
 	}
 }
 

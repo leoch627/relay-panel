@@ -17,7 +17,7 @@ import (
 
 // panelSemver 是版本号的唯一来源：发布标签必须是 "v"+panelSemver（CI 会校验），
 // 在线升级据此比较新旧。
-const panelSemver = "1.2.0"
+const panelSemver = "1.3.3"
 
 const panelVersion = "relay-panel v" + panelSemver + " (tcp_pool v1.8)"
 
@@ -30,6 +30,8 @@ type API struct {
 	traffic *TrafficCollector
 	prober  *Prober
 	updater *Updater
+	// autoNodeUpgrade：节点上报的版本低于主控时，自动下发升级到主控当前版本（PANEL_NODE_AUTO_UPGRADE=0 关闭）
+	autoNodeUpgrade bool
 }
 
 func (a *API) tlsFingerprint() string {
@@ -189,6 +191,10 @@ type ruleDTO struct {
 	NodeID            int64          `json:"node_id"`
 	RateLimitKBps     int            `json:"rate_limit_kbps"`     //实例限速 KB/s，0不限
 	TrafficQuotaBytes int64          `json:"traffic_quota_bytes"` //流量配额字节，0不限
+	ProxyProtocol     int            `json:"proxy_protocol"`      //PROXY protocol：0关闭 1=v1 2=v2
+	TunnelExitID      int64          `json:"tunnel_exit_id"`      //TLS 隧道出口节点，0 直连
+	NodeIDs           []int64        `json:"node_ids,omitempty"`  //多节点：给出时按规则组在这些节点上各跑一份
+	Group             string         `json:"group,omitempty"`     //仅导入导出使用
 }
 
 // validateRule 校验失败时直接写出错误响应并返回 nil。
@@ -211,6 +217,8 @@ func (a *API) checkRule(req *ruleDTO, existingTag string) (*Rule, int, string) {
 	if !validLocalIP(req.ListenIP) {
 		return nil, 400, "监听 IP 不合法（支持 IPv4/IPv6 地址）"
 	}
+	// 存成规范写法，避免同一地址的不同写法绕过冲突检查
+	req.ListenIP = net.ParseIP(req.ListenIP).String()
 	if !validPort(req.ListenPort) {
 		return nil, 400, "监听端口需在 1-65535"
 	}
@@ -229,11 +237,30 @@ func (a *API) checkRule(req *ruleDTO, existingTag string) (*Rule, int, string) {
 	if req.EnableUDP && !validPort(req.RemoteUDPPort) {
 		return nil, 400, "远端 UDP 端口需在 1-65535"
 	}
+	if req.ProxyProtocol < 0 || req.ProxyProtocol > 2 {
+		return nil, 400, "PROXY protocol 只能是 0（关闭）、1（v1）或 2（v2）"
+	}
+	if req.ProxyProtocol > 0 && !req.EnableTCP {
+		return nil, 400, "PROXY protocol 仅适用于 TCP 转发，请先启用 TCP"
+	}
+	// 本机规则还会写 relays.conf 镜像；旧版 relay CLI 解析器不认识该键，镜像只能省略它，
+	// 之后用 relay 命令重启会悄悄丢掉 PROXY 头，所以这种情况下直接拒绝。
+	if req.ProxyProtocol > 0 && req.NodeID == 0 && !a.sd.mirrorProxyProtocol() {
+		return nil, 400, "本机装有旧版 relay CLI 解析器，无法保存 PROXY protocol；请重新执行 panel_install.sh 刷新后再试"
+	}
 	if req.NodeID != 0 {
 		n := a.store.GetNode(req.NodeID)
 		if n == nil || n.Deleting {
 			return nil, 400, "所选节点不存在或正在清理"
 		}
+		if req.ProxyProtocol > 0 && !nodeKernelSupportsProxyProtocol(n) {
+			return nil, 400, "该节点的 tcp_pool 内核不支持 PROXY protocol，请先升级节点"
+		}
+	} else if req.ProxyProtocol > 0 && a.sd != nil && !a.sd.KernelSupportsProxyProtocol() {
+		return nil, 400, "本机 tcp_pool 内核不支持 PROXY protocol，请重新执行安装脚本更新内核"
+	}
+	if msg := a.checkTunnel(req); msg != "" {
+		return nil, 400, msg
 	}
 	if a.store.PortInUse(&Rule{NodeID: req.NodeID, ListenIP: req.ListenIP, ListenPort: req.ListenPort, EnableTCP: req.EnableTCP, EnableUDP: req.EnableUDP}, existingTag) {
 		return nil, 409, fmt.Sprintf("该节点上监听 %s:%d 已被其他规则占用", req.ListenIP, req.ListenPort)
@@ -261,7 +288,55 @@ func (a *API) checkRule(req *ruleDTO, existingTag string) (*Rule, int, string) {
 		NodeID:            req.NodeID,
 		RateLimitKBps:     req.RateLimitKBps,
 		TrafficQuotaBytes: req.TrafficQuotaBytes,
+		ProxyProtocol:     req.ProxyProtocol,
+		TunnelExitID:      req.TunnelExitID,
 	}, 200, ""
+}
+
+// checkTunnel 校验 TLS 隧道设置；回环端口分配和出口端口冲突在保存时由 Store 处理。
+func (a *API) checkTunnel(req *ruleDTO) string {
+	if req.TunnelExitID == 0 {
+		return ""
+	}
+	if req.NodeID == 0 {
+		return "TLS 隧道的中转要放在被控节点上，请先选择中转节点"
+	}
+	if req.TunnelExitID == req.NodeID {
+		return "隧道出口不能是中转节点自己"
+	}
+	if !req.EnableTCP || req.EnableUDP {
+		return "TLS 隧道只转发 TCP，请关闭 UDP"
+	}
+	entry := a.store.GetNode(req.NodeID)
+	exit := a.store.GetNode(req.TunnelExitID)
+	if exit == nil || exit.Deleting {
+		return "所选出口节点不存在或正在清理"
+	}
+	if exit.Address == "" || exit.TunnelPort == 0 {
+		return "出口节点 " + exit.Name + " 还没设置入口地址和隧道端口（节点管理里编辑）"
+	}
+	if !nodeHasFeature(exit, nodeFeatureTLSTunnel) || ParseNodeReport(exit).TunnelFP == "" {
+		return "出口节点 " + exit.Name + " 还没上报隧道证书：请确认它已升级到支持 TLS 隧道的版本并在线"
+	}
+	if entry != nil && entry.ReportJSON != "" && !nodeHasFeature(entry, nodeFeatureTLSTunnel) {
+		return "中转节点 " + entry.Name + " 的客户端版本不支持 TLS 隧道，请先升级节点"
+	}
+	return ""
+}
+
+// nodeKernelSupportsProxyProtocol 按节点最近一次上报的 tcp_pool --version 判断内核能否发送
+// PROXY 头。旧内核会忽略 PROXY_PROTOCOL 直接转发，落地端开启 acceptProxyProtocol 后连接全部失败，
+// 所以只拒绝明确不支持的内核；尚未上报（新节点）时放行，节点自解压内嵌内核后即支持。
+func nodeKernelSupportsProxyProtocol(n *Node) bool {
+	rep := ParseNodeReport(n)
+	if rep == nil {
+		return true
+	}
+	v := rep.TCPoolVersion
+	if !strings.Contains(v, "features:") {
+		return true
+	}
+	return strings.Contains(v, kernelFeatureProxyProtocol)
 }
 
 func (a *API) handleRulesList(w http.ResponseWriter, r *http.Request) {
@@ -272,12 +347,13 @@ func (a *API) handleRulesList(w http.ResponseWriter, r *http.Request) {
 	rules := a.store.ListRules(u.ID, u.IsAdmin)
 	type row struct {
 		Rule
-		Status   UnitStatus   `json:"status"`
-		Stats    *RuleStats   `json:"stats"`
-		Probe    *ProbeResult `json:"probe"`
-		Owner    string       `json:"owner"`
-		NodeName string       `json:"node_name"`
-		MyRule   bool         `json:"my_rule"`
+		Status   UnitStatus     `json:"status"`
+		Stats    *RuleStats     `json:"stats"`
+		Probe    *ProbeResult   `json:"probe"`
+		Owner    string         `json:"owner"`
+		NodeName string         `json:"node_name"`
+		MyRule   bool           `json:"my_rule"`
+		Tunnel   *ruleTunnelRow `json:"tunnel,omitempty"`
 	}
 	// 远端规则状态来自节点最近一次上报
 	nodeReports := map[int64]*NodeReport{}
@@ -339,9 +415,37 @@ func (a *API) handleRulesList(w http.ResponseWriter, r *http.Request) {
 			Owner:    ownerUsername(owner),
 			NodeName: nodeName,
 			MyRule:   rl.OwnerID == u.ID,
+			Tunnel:   a.tunnelRow(rl, nodeReports),
 		})
 	}
 	writeJSON(w, 200, map[string]any{"rules": rows})
+}
+
+// ruleTunnelRow 是规则列表里隧道的展示信息：出口节点名和中转端隧道客户端状态。
+type ruleTunnelRow struct {
+	ExitName string `json:"exit_name"`
+	Active   string `json:"active"` // active / inactive / waiting（出口证书未就绪）/ unknown
+}
+
+func (a *API) tunnelRow(rl *Rule, reports map[int64]*NodeReport) *ruleTunnelRow {
+	if rl.TunnelExitID == 0 {
+		return nil
+	}
+	row := &ruleTunnelRow{ExitName: "(节点已删除)", Active: "unknown"}
+	exit := a.store.GetNode(rl.TunnelExitID)
+	if exit != nil {
+		row.ExitName = exit.Name
+		if rep := reports[exit.ID]; rep == nil || rep.TunnelFP == "" {
+			row.Active = "waiting"
+			return row
+		}
+	}
+	if rep := reports[rl.NodeID]; rep != nil {
+		if st, ok := rep.Tunnels[tunnelClientName(rl.Tag)]; ok {
+			row.Active = st.Active
+		}
+	}
+	return row
 }
 
 func ownerUsername(u *User) string {
@@ -360,6 +464,12 @@ func (a *API) handleRuleCreate(w http.ResponseWriter, r *http.Request) {
 	if err := readBody(r, &req); err != nil {
 		errJSON(w, 400, "请求格式错误")
 		return
+	}
+	if ids := normalizeNodeIDs(req.NodeIDs); len(ids) > 1 {
+		a.createRuleGroup(w, u, &req, ids)
+		return
+	} else if len(ids) == 1 {
+		req.NodeID = ids[0]
 	}
 	if a.store.GetRule(req.Tag) != nil {
 		errJSON(w, 409, "标签已存在: "+req.Tag)
@@ -405,12 +515,21 @@ func (a *API) handleRuleUpdate(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, 400, "标签不可修改（删除后重建）")
 		return
 	}
+	if req.NodeIDs != nil {
+		ids := normalizeNodeIDs(req.NodeIDs)
+		if old.Group != "" || len(ids) != 1 {
+			a.updateRuleGroup(w, u, old, &req, ids)
+			return
+		}
+		req.NodeID = ids[0] //未分组且只选一台：等同于普通编辑（可迁移节点）
+	}
 	rule := a.validateRule(w, &req, tag)
 	if rule == nil {
 		return
 	}
 	rule.OwnerID = old.OwnerID
 	rule.DesiredState = old.DesiredState
+	rule.Group = old.Group
 	// Stop the old local instance before publishing the remote assignment.
 	if old.NodeID == 0 && rule.NodeID != 0 {
 		if err := a.sd.DeleteUnit(rule.Tag); err != nil {
@@ -508,12 +627,33 @@ func (a *API) handleRuleDelete(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, 403, "只能删除自己的转发")
 		return
 	}
-	if _, err := a.deleteRule(old); err != nil {
-		errJSON(w, 500, err.Error())
-		return
+	targets := []*Rule{old}
+	if r.URL.Query().Get("group") == "1" {
+		targets = a.groupMembers(old)
+		for _, m := range targets {
+			if !u.IsAdmin && m.OwnerID != u.ID {
+				errJSON(w, 403, "只能删除自己的转发")
+				return
+			}
+		}
 	}
-	if old.NodeID == 0 {
+	reload := false
+	var firstErr error
+	for _, m := range targets {
+		deleted, err := a.deleteRule(m)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if deleted && m.NodeID == 0 {
+			reload = true
+		}
+	}
+	if reload {
 		a.sd.DaemonReload()
+	}
+	if firstErr != nil {
+		errJSON(w, 500, firstErr.Error())
+		return
 	}
 	writeJSON(w, 200, map[string]string{"ok": "1"})
 }
@@ -801,6 +941,7 @@ func (a *API) Register(mux *http.ServeMux) {
 	// 节点（主从）
 	mux.HandleFunc("GET /api/nodes", a.handleNodesList)
 	mux.HandleFunc("POST /api/nodes", a.handleNodeCreate)
+	mux.HandleFunc("PUT /api/nodes/{id}", a.handleNodeUpdate)
 	mux.HandleFunc("DELETE /api/nodes/{id}", a.handleNodeDelete)
 	mux.HandleFunc("POST /api/nodes/{id}/key", a.handleNodeRegenKey)
 	mux.HandleFunc("POST /api/nodes/upgrade", a.handleNodesUpgrade)
