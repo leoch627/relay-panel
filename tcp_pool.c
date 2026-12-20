@@ -927,10 +927,7 @@ static void udp_receive_clients(uint64_t now) {
         socklen_t clen = sizeof(cli);
 
         ssize_t n = recvfrom(udp_listen_fd, buf, sizeof(buf), 0, (struct sockaddr*)&cli, &clen);
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            break;
-        }
+        if (n < 0) break;
 
         if (!udp_rate_allowed(g_tokens_up)) continue;
         UdpAssoc *u = udp_get_or_create(&cli, clen, now, epfd);
@@ -947,10 +944,7 @@ static void udp_receive_remote(UdpAssoc *u, uint64_t now) {
     for (unsigned batch = 0; batch < 64; batch++) {
         uint8_t buf[65535];
         ssize_t n = recv(u->up_fd, buf, sizeof(buf), 0);
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            break;
-        }
+        if (n < 0) break;
 
         if (!udp_rate_allowed(g_tokens_down)) continue;
         ssize_t s = sendto(udp_listen_fd, buf, (size_t)n, MSG_DONTWAIT,
@@ -1173,10 +1167,7 @@ int main(int argc, char **argv) {
                     struct sockaddr_storage peer_addr;
                     socklen_t peer_len = sizeof(peer_addr);
                     int cli = accept4(listen_fd, (struct sockaddr*)&peer_addr, &peer_len, SOCK_NONBLOCK);
-                    if (cli < 0) {
-                        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                        break;
-                    }
+                    if (cli < 0) break;
                     set_tcp_socket_options(cli);
 
                     //先生成PROXY头，失败时不占用预连接
