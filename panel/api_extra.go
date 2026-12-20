@@ -182,6 +182,7 @@ func (a *API) handleRulesImport(w http.ResponseWriter, r *http.Request) {
 	}
 	var imported, skipped, failed int
 	var firstErr string
+	groupNames := a.resolveImportGroups(req.Rules)
 	for i := range req.Rules {
 		dto := req.Rules[i]
 		if a.store.GetRule(dto.Tag) != nil {
@@ -204,7 +205,7 @@ func (a *API) handleRulesImport(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		rl.OwnerID = u.ID
-		rl.Group = dto.Group
+		rl.Group = groupNames[dto.Group]
 		if err := a.store.CreateRule(rl); err != nil {
 			if err == ErrDuplicate {
 				skipped++

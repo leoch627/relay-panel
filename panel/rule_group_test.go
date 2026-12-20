@@ -128,3 +128,105 @@ func TestMemberTagTruncatesAndAvoidsCollisions(t *testing.T) {
 		t.Fatalf("memberTag = %q", got)
 	}
 }
+
+func TestAddingGroupNodeDoesNotRestartUnchangedMembers(t *testing.T) {
+	a, mux, _ := testAPI(t)
+	n1, _ := a.store.CreateNode("a")
+	n2, _ := a.store.CreateNode("b")
+	n3, _ := a.store.CreateNode("c")
+	body := map[string]any{"tag": "g", "listen_port": 31001, "remote_host": "1.2.3.4", "remote_tcp_port": 443,
+		"enable_tcp": true, "node_ids": []int64{n1.ID, n2.ID}}
+	if w := testCall(t, mux, "POST", "/api/rules", body); w.Code != 200 {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	before := a.store.GetRule("g-n1").UpdatedAt
+	body["tag"] = "g-n1"
+	body["node_ids"] = []int64{n1.ID, n2.ID, n3.ID}
+	if w := testCall(t, mux, "PUT", "/api/rules/g-n1", body); w.Code != 200 {
+		t.Fatalf("add node: %d %s", w.Code, w.Body.String())
+	}
+	if !a.store.GetRule("g-n1").UpdatedAt.Equal(before) {
+		t.Fatal("unchanged member revision advanced (node would restart it)")
+	}
+	if a.store.GetRule("g-n3") == nil {
+		t.Fatal("new member missing")
+	}
+	// 未分组规则加入组：只改组名，不推进版本
+	r := testRule("solo", 1)
+	r.NodeID = n1.ID
+	r.ListenPort = 31002
+	a.store.UpsertRule(r)
+	before = a.store.GetRule("solo").UpdatedAt
+	sb := map[string]any{"tag": "solo", "listen_ip": r.ListenIP, "listen_port": r.ListenPort, "remote_host": r.RemoteHost,
+		"remote_tcp_port": r.RemoteTCPPort, "enable_tcp": true, "node_ids": []int64{n1.ID, n2.ID}}
+	if w := testCall(t, mux, "PUT", "/api/rules/solo", sb); w.Code != 200 {
+		t.Fatalf("join: %d %s", w.Code, w.Body.String())
+	}
+	got := a.store.GetRule("solo")
+	if got.Group != "solo" || !got.UpdatedAt.Equal(before) {
+		t.Fatalf("regroup: group=%q bumped=%v", got.Group, !got.UpdatedAt.Equal(before))
+	}
+}
+
+func TestGroupEditRejectsTunnelPortClashWithoutDeleting(t *testing.T) {
+	a, mux, _ := testAPI(t)
+	n1, _ := a.store.CreateNode("a")
+	n2, _ := a.store.CreateNode("b")
+	n3, _ := a.store.CreateNode("c")
+	a.store.mu.Lock()
+	for _, n := range a.store.st.Nodes {
+		if n.ID == n3.ID {
+			n.TunnelPort = 443
+		}
+	}
+	a.store.mu.Unlock()
+	body := map[string]any{"tag": "g", "listen_port": 31001, "remote_host": "1.2.3.4", "remote_tcp_port": 443,
+		"enable_tcp": true, "node_ids": []int64{n1.ID, n2.ID}}
+	if w := testCall(t, mux, "POST", "/api/rules", body); w.Code != 200 {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	body["tag"] = "g-n1"
+	body["listen_port"] = 443
+	body["node_ids"] = []int64{n1.ID, n3.ID}
+	if w := testCall(t, mux, "PUT", "/api/rules/g-n1", body); w.Code == 200 {
+		t.Fatal("tunnel port clash accepted")
+	}
+	if a.store.GetRule("g-n2") == nil || a.store.GetRule("g-n1").ListenPort != 31001 || a.store.GetRule("g-n3") != nil {
+		t.Fatal("rejected edit changed the group")
+	}
+}
+
+func TestImportDoesNotMergeUnrelatedGroups(t *testing.T) {
+	a, mux, _ := testAPI(t)
+	n1, _ := a.store.CreateNode("a")
+	n2, _ := a.store.CreateNode("b")
+	body := map[string]any{"tag": "office", "listen_port": 31001, "remote_host": "1.2.3.4", "remote_tcp_port": 443,
+		"enable_tcp": true, "node_ids": []int64{n1.ID, n2.ID}}
+	if w := testCall(t, mux, "POST", "/api/rules", body); w.Code != 200 {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	mk := func(tag string, node int64, port int) map[string]any {
+		return map[string]any{"tag": tag, "listen_port": port, "remote_host": "9.9.9.9", "remote_tcp_port": 80,
+			"enable_tcp": true, "node_id": node, "group": "office"}
+	}
+	// 备份里的 office 与线上无关（tag 不同）
+	w := testCall(t, mux, "POST", "/api/rules/import", map[string]any{"rules": []any{mk("x1", n1.ID, 31010), mk("x2", n2.ID, 31010)}})
+	if w.Code != 200 {
+		t.Fatalf("import: %d %s", w.Code, w.Body.String())
+	}
+	if got := groupTags(a, "office"); len(got) != 2 {
+		t.Fatalf("unrelated import merged into office: %v", got)
+	}
+	if g := a.store.GetRule("x1").Group; g == "office" || g == "" || a.store.GetRule("x2").Group != g {
+		t.Fatalf("imported group = %q / %q", g, a.store.GetRule("x2").Group)
+	}
+	// 恢复同一个组（含线上已有的成员 tag）沿用原名
+	testCall(t, mux, "DELETE", "/api/rules/office-n2", nil)
+	w = testCall(t, mux, "POST", "/api/rules/import", map[string]any{"rules": []any{mk("office-n1", n1.ID, 31001), mk("office-n2", n2.ID, 31001)}})
+	if w.Code != 200 {
+		t.Fatalf("restore: %d %s", w.Code, w.Body.String())
+	}
+	if got := groupTags(a, "office"); len(got) != 2 {
+		t.Fatalf("restore did not rejoin office: %v", got)
+	}
+}

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -64,9 +65,11 @@ func memberTag(base string, nodeID int64, taken func(string) bool) string {
 }
 
 type groupPlan struct {
-	updates []*Rule // 已有成员，保留 tag/节点
+	updates []*Rule // 已有成员且转发配置有变化，保留 tag/节点
+	regroup []*Rule // 已有成员，配置没变只是组名变了：只改元数据，不重启实例
 	creates []*Rule // 新增节点上的成员
 	deletes []*Rule // 被移出的成员
+	group   string  // 结果组名（只剩一台时为空）
 }
 
 // planGroup 按 req 的共享配置和目标节点集合规划组成员变化，全部校验通过才返回。
@@ -89,6 +92,7 @@ func (a *API) planGroup(req *ruleDTO, nodeIDs []int64, members []*Rule, base, gr
 	if len(nodeIDs) == 1 {
 		group = ""
 	}
+	plan.group = group
 	for _, nid := range nodeIDs {
 		dto := *req
 		dto.NodeID = nid
@@ -112,12 +116,27 @@ func (a *API) planGroup(req *ruleDTO, nodeIDs []int64, members []*Rule, base, gr
 		if m := byNode[nid]; m != nil {
 			rl.OwnerID = m.OwnerID
 			rl.DesiredState = m.DesiredState
-			plan.updates = append(plan.updates, rl)
+			switch {
+			case !sameRuleConfig(m, rl):
+				plan.updates = append(plan.updates, rl)
+			case m.Group != group:
+				plan.regroup = append(plan.regroup, m)
+			}
+			// 配置和组名都没变：不动它，避免无谓重启断开现有连接
 		} else {
 			plan.creates = append(plan.creates, rl)
 		}
 	}
 	return plan, 200, ""
+}
+
+// sameRuleConfig 判断两条规则的转发配置是否一致（不含 tag/节点/归属/运行状态）。
+func sameRuleConfig(a, b *Rule) bool {
+	return a.ListenIP == b.ListenIP && a.ListenPort == b.ListenPort && a.RemoteHost == b.RemoteHost &&
+		a.EnableTCP == b.EnableTCP && a.EnableUDP == b.EnableUDP &&
+		(!a.EnableTCP || a.RemoteTCPPort == b.RemoteTCPPort) && (!a.EnableUDP || a.RemoteUDPPort == b.RemoteUDPPort) && maps.Equal(a.Advanced, b.Advanced) &&
+		a.Remark == b.Remark && a.RateLimitKBps == b.RateLimitKBps && a.TrafficQuotaBytes == b.TrafficQuotaBytes &&
+		ruleProxyProtocol(a) == ruleProxyProtocol(b) && a.TunnelExitID == b.TunnelExitID
 }
 
 func cloneAdvanced(m map[string]int) map[string]int {
@@ -141,12 +160,21 @@ func (a *API) nodeLabel(id int64) string {
 	return "节点 " + strconv.FormatInt(id, 10)
 }
 
-// executeGroup 依次执行更新、新增和删除；单步失败继续执行其余步骤，返回第一条错误。
+// executeGroup 依次执行更新、新增和删除，返回第一条错误。前面的更新或新增有失败时
+// 不再删除被移出的成员，避免保存失败后组里反而少了节点。
 func (a *API) executeGroup(plan *groupPlan, ownerID int64, oldNodes map[string]int64) (saved []*Rule, firstErr error) {
 	note := func(err error) {
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+	for _, rl := range plan.regroup {
+		if err := a.store.SetRuleGroup(rl.Tag, rl.Group, plan.group); err != nil {
+			note(fmt.Errorf("%s 保存失败: %w", rl.Tag, err))
+			continue
+		}
+		rl.Group = plan.group
+		saved = append(saved, rl)
 	}
 	for _, rl := range plan.updates {
 		if err := a.store.UpsertRule(rl); err != nil {
@@ -168,6 +196,9 @@ func (a *API) executeGroup(plan *groupPlan, ownerID int64, oldNodes map[string]i
 			note(fmt.Errorf("%s 已保存但启动失败: %w", rl.Tag, err))
 		}
 		saved = append(saved, rl)
+	}
+	if firstErr != nil {
+		return saved, firstErr
 	}
 	reload := false
 	for _, rl := range plan.deletes {
@@ -247,4 +278,49 @@ func (a *API) groupExists(name string) bool {
 		}
 	}
 	return false
+}
+
+// resolveImportGroups 决定导入规则的组名：备份里的组名与面板上已有的组重名时，
+// 只有当该组在备份里的某个 tag 正是面板上这个组的成员（即恢复同一个组）才沿用原名，
+// 否则改用新名字，避免把两个无关的组合并，之后编辑/整组删除误伤线上规则。
+func (a *API) resolveImportGroups(rules []ruleDTO) map[string]string {
+	existing := map[string]bool{}
+	memberOf := map[string]string{}
+	for _, x := range a.store.ListRules(0, true) {
+		if x.Group != "" {
+			existing[x.Group] = true
+			memberOf[x.Tag] = x.Group
+		}
+	}
+	same := map[string]bool{}
+	for _, d := range rules {
+		if d.Group != "" && memberOf[d.Tag] == d.Group {
+			same[d.Group] = true
+		}
+	}
+	out := map[string]string{"": ""}
+	used := func(n string) bool { return existing[n] || slices.Contains(slices.Collect(maps.Values(out)), n) }
+	for _, d := range rules {
+		g := d.Group
+		if _, done := out[g]; done {
+			continue
+		}
+		if !existing[g] || same[g] {
+			out[g] = g
+			continue
+		}
+		name := ""
+		for i := 1; i < 100 && name == ""; i++ {
+			s := "-imp" + strconv.Itoa(i)
+			b := g
+			if len(b)+len(s) > 32 {
+				b = b[:32-len(s)]
+			}
+			if !used(b + s) {
+				name = b + s
+			}
+		}
+		out[g] = name // 生成失败时为空：作为独立规则导入
+	}
+	return out
 }
