@@ -1,7 +1,10 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -228,5 +231,80 @@ func TestImportDoesNotMergeUnrelatedGroups(t *testing.T) {
 	}
 	if got := groupTags(a, "office"); len(got) != 2 {
 		t.Fatalf("restore did not rejoin office: %v", got)
+	}
+}
+
+func breakConfDir(t *testing.T, a *API) (restore func()) {
+	t.Helper()
+	dir := a.sd.confDir
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return func() { os.Remove(dir); os.MkdirAll(dir, 0o755) }
+}
+
+func TestGroupRetryAfterLocalApplyFailure(t *testing.T) {
+	a, mux, _ := testAPI(t)
+	os.MkdirAll(a.sd.confDir, 0o755)
+	n1, _ := a.store.CreateNode("a")
+	body := map[string]any{"tag": "g", "listen_port": 31001, "remote_host": "1.2.3.4", "remote_tcp_port": 443,
+		"enable_tcp": true, "node_ids": []int64{0, n1.ID}}
+	if w := testCall(t, mux, "POST", "/api/rules", body); w.Code != 200 {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	// 改目标时本机写配置失败；之后用同样的表单重试，本机必须真正重写
+	restore := breakConfDir(t, a)
+	body["tag"] = "g-local"
+	body["remote_host"] = "5.6.7.8"
+	if w := testCall(t, mux, "PUT", "/api/rules/g-local", body); w.Code == 200 {
+		t.Fatal("expected local apply failure")
+	}
+	restore()
+	if w := testCall(t, mux, "PUT", "/api/rules/g-local", body); w.Code != 200 {
+		t.Fatalf("retry: %d %s", w.Code, w.Body.String())
+	}
+	b, err := os.ReadFile(filepath.Join(a.sd.confDir, "g-local.conf"))
+	if err != nil || !strings.Contains(string(b), "5.6.7.8") {
+		t.Fatalf("local env not rewritten on retry: %q %v", b, err)
+	}
+	// 缩减到只剩本机时写配置失败：幸存成员保留组名，重试仍能删掉远端成员
+	restore = breakConfDir(t, a)
+	body["remote_host"] = "9.9.9.9"
+	body["node_ids"] = []int64{0}
+	if w := testCall(t, mux, "PUT", "/api/rules/g-local", body); w.Code == 200 {
+		t.Fatal("expected local apply failure")
+	}
+	if a.store.GetRule("g-local").Group != "g" || a.store.GetRule("g-n1") == nil {
+		t.Fatal("failed reduction should keep group intact")
+	}
+	restore()
+	if w := testCall(t, mux, "PUT", "/api/rules/g-local", body); w.Code != 200 {
+		t.Fatalf("retry reduce: %d %s", w.Code, w.Body.String())
+	}
+	if a.store.GetRule("g-n1") != nil || a.store.GetRule("g-local").Group != "" {
+		t.Fatal("retry did not finish reduction")
+	}
+}
+
+func TestImportRestoresIntoRenamedGroup(t *testing.T) {
+	a, mux, _ := testAPI(t)
+	n1, _ := a.store.CreateNode("a")
+	n2, _ := a.store.CreateNode("b")
+	testCall(t, mux, "POST", "/api/rules", map[string]any{"tag": "office", "listen_port": 31001, "remote_host": "1.2.3.4",
+		"remote_tcp_port": 443, "enable_tcp": true, "node_ids": []int64{n1.ID, n2.ID}})
+	mk := func(tag string, node int64) map[string]any {
+		return map[string]any{"tag": tag, "listen_port": 31010, "remote_host": "9.9.9.9", "remote_tcp_port": 80,
+			"enable_tcp": true, "node_id": node, "group": "office"}
+	}
+	backup := map[string]any{"rules": []any{mk("x1", n1.ID), mk("x2", n2.ID)}}
+	testCall(t, mux, "POST", "/api/rules/import", backup)
+	renamed := a.store.GetRule("x1").Group
+	testCall(t, mux, "DELETE", "/api/rules/x2", nil)
+	testCall(t, mux, "POST", "/api/rules/import", backup)
+	if g := a.store.GetRule("x2").Group; g != renamed {
+		t.Fatalf("restored x2 into %q, want %q", g, renamed)
 	}
 }

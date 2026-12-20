@@ -66,7 +66,8 @@ func memberTag(base string, nodeID int64, taken func(string) bool) string {
 
 type groupPlan struct {
 	updates []*Rule // 已有成员且转发配置有变化，保留 tag/节点
-	regroup []*Rule // 已有成员，配置没变只是组名变了：只改元数据，不重启实例
+	regroup []*Rule // 已有成员加入组：配置没变只改组名元数据，不重启实例
+	leave   []*Rule // 组只剩一台时，最后一步清掉幸存成员的组名（删除其他成员成功后）
 	creates []*Rule // 新增节点上的成员
 	deletes []*Rule // 被移出的成员
 	group   string  // 结果组名（只剩一台时为空）
@@ -116,10 +117,16 @@ func (a *API) planGroup(req *ruleDTO, nodeIDs []int64, members []*Rule, base, gr
 		if m := byNode[nid]; m != nil {
 			rl.OwnerID = m.OwnerID
 			rl.DesiredState = m.DesiredState
+			rl.OverQuota = m.OverQuota
+			if group == "" && m.Group != "" {
+				//退出分组放到最后：中途失败时它仍在组里，重试还能走组编辑把其他节点删掉
+				rl.Group = m.Group
+				plan.leave = append(plan.leave, m)
+			}
 			switch {
-			case !sameRuleConfig(m, rl):
+			case !sameRuleConfig(m, rl) || !a.sd.LocalApplied(m):
 				plan.updates = append(plan.updates, rl)
-			case m.Group != group:
+			case m.Group != rl.Group:
 				plan.regroup = append(plan.regroup, m)
 			}
 			// 配置和组名都没变：不动它，避免无谓重启断开现有连接
@@ -211,6 +218,12 @@ func (a *API) executeGroup(plan *groupPlan, ownerID int64, oldNodes map[string]i
 	if reload {
 		a.sd.DaemonReload()
 	}
+	if firstErr != nil {
+		return saved, firstErr
+	}
+	for _, rl := range plan.leave {
+		note(a.store.SetRuleGroup(rl.Tag, rl.Group, ""))
+	}
 	return saved, firstErr
 }
 
@@ -280,9 +293,10 @@ func (a *API) groupExists(name string) bool {
 	return false
 }
 
-// resolveImportGroups 决定导入规则的组名：备份里的组名与面板上已有的组重名时，
-// 只有当该组在备份里的某个 tag 正是面板上这个组的成员（即恢复同一个组）才沿用原名，
-// 否则改用新名字，避免把两个无关的组合并，之后编辑/整组删除误伤线上规则。
+// resolveImportGroups 决定导入规则的组名：
+//   - 备份里某组的 tag 在面板上已存在且都属于同一个组（恢复同一个组，哪怕当初导入时改过名）：并入那个组；
+//   - 否则组名没被占用就沿用原名，被无关的组占用则改用新名字，避免把两个无关的组合并，
+//     之后编辑/整组删除误伤线上规则。
 func (a *API) resolveImportGroups(rules []ruleDTO) map[string]string {
 	existing := map[string]bool{}
 	memberOf := map[string]string{}
@@ -292,10 +306,13 @@ func (a *API) resolveImportGroups(rules []ruleDTO) map[string]string {
 			memberOf[x.Tag] = x.Group
 		}
 	}
-	same := map[string]bool{}
+	live := map[string]map[string]bool{} // 备份组 -> 其 tag 在面板上所属的组
 	for _, d := range rules {
-		if d.Group != "" && memberOf[d.Tag] == d.Group {
-			same[d.Group] = true
+		if d.Group != "" && memberOf[d.Tag] != "" {
+			if live[d.Group] == nil {
+				live[d.Group] = map[string]bool{}
+			}
+			live[d.Group][memberOf[d.Tag]] = true
 		}
 	}
 	out := map[string]string{"": ""}
@@ -305,7 +322,13 @@ func (a *API) resolveImportGroups(rules []ruleDTO) map[string]string {
 		if _, done := out[g]; done {
 			continue
 		}
-		if !existing[g] || same[g] {
+		if len(live[g]) == 1 {
+			for name := range live[g] {
+				out[g] = name
+			}
+			continue
+		}
+		if !existing[g] {
 			out[g] = g
 			continue
 		}

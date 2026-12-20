@@ -185,6 +185,22 @@ func (m *SystemdManager) WriteRuleFiles(rules []*Rule, changed *Rule) error {
 	return writeFileAtomic(m.relaysConf, m.mirror(localRules(rules)), 0o644)
 }
 
+// LocalApplied 判断本机规则的 env 文件是否已是当前配置、实例状态是否符合期望，
+// 用于规则组编辑时跳过真正已生效的成员（之前保存后应用失败的仍会重试）。
+func (m *SystemdManager) LocalApplied(r *Rule) bool {
+	if r.NodeID != 0 || m.run.DryRun {
+		return true
+	}
+	b, err := os.ReadFile(m.confDir + "/" + r.Tag + ".conf")
+	if err != nil || string(b) != m.EnvFileContent(r) {
+		return false
+	}
+	if r.DesiredState == "stopped" || r.OverQuota {
+		return true
+	}
+	return m.Status(r.Tag).Active == "active"
+}
+
 // SyncAll 全量重写所有本机 env 文件与镜像（面板启动/规则删除后调用）。
 func (m *SystemdManager) SyncAll(rules []*Rule) error {
 	if m.run.DryRun {
