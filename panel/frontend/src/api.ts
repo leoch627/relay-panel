@@ -52,6 +52,13 @@ export interface UpdateInfo {
   nodes: UpdateNode[];
 }
 
+/** Telegram 通知设置；Token 只写不读，token_hint 仅含公开的机器人 ID */
+export interface AlertSettings {
+  enabled: boolean; token_set: boolean; token_hint: string; chat_id: string; api_base: string;
+  node: boolean; probe: boolean; quota: boolean; down: boolean;
+  node_minutes: number; rule_minutes: number; last_ok: string; last_error: string;
+}
+
 let onUnauthorized: (() => void) | null = null;
 
 // 顶栏"实时同步"指示：记录最近一次请求是否连上了主控，而不是永远显示绿色

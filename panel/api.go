@@ -30,6 +30,7 @@ type API struct {
 	traffic *TrafficCollector
 	prober  *Prober
 	updater *Updater
+	alerter *Alerter
 	// autoNodeUpgrade：节点上报的版本低于主控时，自动下发升级到主控当前版本（PANEL_NODE_AUTO_UPGRADE=0 关闭）
 	autoNodeUpgrade bool
 }
@@ -936,6 +937,9 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/system/tuning", a.handleApplyTuning)
 	mux.HandleFunc("GET /api/system/update", a.handleUpdateStatus)
 	mux.HandleFunc("POST /api/system/update", a.handleUpdateApply)
+	mux.HandleFunc("GET /api/system/alerts", a.handleAlertsGet)
+	mux.HandleFunc("PUT /api/system/alerts", a.handleAlertsUpdate)
+	mux.HandleFunc("POST /api/system/alerts/test", a.handleAlertsTest)
 	mux.HandleFunc("GET /api/tls", a.handleTLSInfo)
 	mux.HandleFunc("GET /api/traffic", a.handleTraffic)
 	// 节点（主从）
