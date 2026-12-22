@@ -129,6 +129,7 @@ type alertObs struct {
 	badSince  time.Time
 	goodSince time.Time
 	bad, good int
+	sure      bool
 	lastID    string
 }
 
@@ -136,6 +137,7 @@ type alertSample struct {
 	ok    bool
 	id    string    // 与上次相同表示没有新结果；空表示每轮都算
 	since time.Time // 异常起点，零值取首次看到的时间
+	sure  bool      // 已经确认异常，不用再等设定的分钟数
 }
 
 // alertSnapshot：watched 里的对象才可能告警，不在其中的（已删除、停用等）直接丢弃未结束的告警；
@@ -150,6 +152,7 @@ type alertSnapshot struct {
 // alertRestarts 用自动重启次数识别反复崩溃：两次崩溃之间实例会显示 active。
 type alertRestarts struct {
 	count   int
+	seen    time.Time   // 上次读到次数的时间
 	recent  []time.Time // alertCrashWindow 内的重启
 	looping time.Time   // 反复崩溃从什么时候开始，零值表示没有
 }
@@ -383,7 +386,7 @@ func (al *Alerter) collect(cfg *AlertConfig, now, base time.Time) *alertSnapshot
 				}
 				sample := alertSample{ok: ok, id: id}
 				if rs := al.restarts[r.Tag]; !ok && rs != nil {
-					sample.since = rs.looping
+					sample.since, sample.sure = rs.looping, !rs.looping.IsZero()
 				}
 				snap.samples[key] = sample
 			}
@@ -434,10 +437,12 @@ func (al *Alerter) instanceOK(tag string, st UnitStatus, now time.Time) (ok, kno
 		return !unitDown(st.Active), true
 	}
 	rs := al.restarts[tag]
-	if rs == nil || n < rs.count { // 第一次看到，或手动重启后计数归零
+	// 第一次看到、手动重启后计数归零，或太久没看到（不知道这期间的重启隔了多久）：从现在的次数算起
+	if rs == nil || n < rs.count || now.Sub(rs.seen) > alertCrashWindow {
 		rs = &alertRestarts{count: n}
 		al.restarts[tag] = rs
 	}
+	rs.seen = now
 	restarted := n > rs.count
 	if restarted {
 		// 两轮之间可能重启了不止一次
@@ -496,7 +501,7 @@ func (al *Alerter) step(snap *alertSnapshot, now time.Time) {
 			o = &alertObs{}
 			al.obs[key] = o
 		}
-		o.info = snap.watched[key]
+		o.info, o.sure = snap.watched[key], s.sure
 		if fresh := s.id == "" || s.id != o.lastID; fresh {
 			o.lastID = s.id
 			if s.ok {
@@ -540,7 +545,7 @@ func (al *Alerter) advance(key string, o *alertObs, now time.Time) {
 		if kind == alertKindNode || kind == alertKindQuota {
 			need = 1
 		}
-		if o.bad < need || now.Sub(o.badSince) < al.db.Config.threshold(kind) {
+		if !o.sure && (o.bad < need || now.Sub(o.badSince) < al.db.Config.threshold(kind)) {
 			return
 		}
 		count := 1

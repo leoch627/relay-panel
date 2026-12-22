@@ -688,3 +688,30 @@ func TestAlertPlainHTTPOnlyInside(t *testing.T) {
 		}
 	}
 }
+
+func TestAlertCrashLoopDoesNotWaitForTheRuleTimeout(t *testing.T) {
+	g := newAlertRig(t, "hk")
+	g.configure(func(d *alertConfigDTO) { d.RuleMinutes = 20 })
+	g.rule("web", 1, "1.1.1.1")
+	g.quiet(3*time.Minute, "healthy")
+	for i := 1; i <= 3; i++ {
+		g.units["web"] = UnitStatus{Active: "active", Restarts: fmt.Sprint(i)}
+		if i < 3 {
+			g.quiet(alertTick, "not a loop yet")
+		}
+	}
+	g.one(5*time.Minute, "web")
+	g.one(15*time.Minute, "恢复")
+}
+
+func TestAlertRestartsWhileNodeWasAwayAreNotALoop(t *testing.T) {
+	g := newAlertRig(t, "hk")
+	g.configure(func(d *alertConfigDTO) { d.Node = false })
+	g.rule("web", 1, "1.1.1.1")
+	g.quiet(3*time.Minute, "healthy")
+	g.online[1] = false
+	g.quiet(3*time.Hour, "offline")
+	g.units["web"] = UnitStatus{Active: "active", Restarts: "3"}
+	g.online[1] = true
+	g.quiet(30*time.Minute, "stable after reconnecting")
+}
