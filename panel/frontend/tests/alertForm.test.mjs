@@ -32,6 +32,7 @@ test("changing the API base needs the token again", () => {
   assert.match(alertFormError(f, saved), /重新填写/);
   assert.equal(alertFormError({ ...f, token }, saved), null);
   assert.equal(alertFormError({ ...f, api_base: "https://api.telegram.org/" }, saved), null);
+  assert.equal(alertFormError({ ...f, api_base: "" }, saved), null);
 });
 
 test("payload is trimmed and numeric", () => {

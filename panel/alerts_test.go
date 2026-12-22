@@ -596,3 +596,95 @@ func TestAlertMessageIsBounded(t *testing.T) {
 		t.Fatalf("%d runes: %s", len([]rune(msg)), msg)
 	}
 }
+
+func TestAlertTargetChangeStartsOver(t *testing.T) {
+	g := newAlertRig(t, "hk")
+	g.rule("web", 1, "old.example")
+	g.quiet(3*time.Minute, "healthy")
+	g.probes["web"] = "fail"
+	g.one(10*time.Minute, "old.example")
+	r := g.store.ListRules(0, true)[0]
+	r.RemoteHost = "new.example"
+	if err := g.store.UpsertRule(r); err != nil {
+		t.Fatal(err)
+	}
+	g.quiet(4*time.Minute, "new target below threshold")
+	g.one(6*time.Minute, "new.example")
+	r = g.store.ListRules(0, true)[0]
+	r.RemoteTCPPort = 8443
+	if err := g.store.UpsertRule(r); err != nil {
+		t.Fatal(err)
+	}
+	g.probes["web"] = "ok"
+	g.quiet(10*time.Minute, "a healthy replacement is not a recovery")
+}
+
+func TestAlertSlowCrashLoop(t *testing.T) {
+	g := newAlertRig(t, "hk")
+	g.rule("web", 1, "1.1.1.1")
+	g.quiet(3*time.Minute, "healthy")
+	g.units["web"] = UnitStatus{Active: "active", Restarts: "1"}
+	g.quiet(30*time.Minute, "one isolated restart")
+	n := 1
+	crash := func(times int) (out []string) {
+		for range times {
+			n++
+			g.units["web"] = UnitStatus{Active: "active", Restarts: fmt.Sprint(n)}
+			out = append(out, g.run(2*time.Minute)...)
+		}
+		return
+	}
+	if got := crash(30); len(got) != 1 || !strings.Contains(got[0], "web") {
+		t.Fatalf("an hour of crashes should be one message, got %q", got)
+	}
+	g.quiet(7*time.Minute, "not stable yet")
+	g.one(6*time.Minute, "恢复")
+}
+
+func TestAlertRecoveryWaitsWhileNodeIsOffline(t *testing.T) {
+	g := newAlertRig(t, "hk")
+	g.configure(func(d *alertConfigDTO) { d.Node = false })
+	g.rule("a", 1, "1.1.1.1")
+	g.rule("b", 1, "1.1.1.1")
+	g.quiet(3*time.Minute, "healthy")
+	g.probes["a"], g.probes["b"] = "fail", "fail"
+	g.one(10*time.Minute, "1.1.1.1")
+	g.probes["a"] = "ok"
+	for i := 0; g.al.db.Incidents["probe:a"].RecoveredAt.IsZero(); i++ {
+		if i > 20 {
+			t.Fatal("a never recovered")
+		}
+		g.quiet(alertTick, "held for b")
+	}
+	g.online[1] = false
+	g.quiet(20*time.Minute, "node offline: recovery is not known any more")
+	g.online[1] = true
+	g.one(10*time.Minute, "恢复")
+}
+
+func TestAlertRelapseAtTheEndOfTheWindow(t *testing.T) {
+	g := newAlertRig(t, "hk")
+	g.rule("web", 1, "1.1.1.1")
+	g.quiet(3*time.Minute, "healthy")
+	g.probes["web"] = "fail"
+	g.one(10*time.Minute, "1.1.1.1")
+	g.probes["web"] = "ok"
+	g.one(5*time.Minute, "恢复")
+	g.quiet(alertFlapWindow-g.clock.Sub(g.al.db.Incidents["probe:web"].ClosedAt)-2*time.Minute, "healthy")
+	g.probes["web"] = "fail"
+	g.one(10*time.Minute, "1.1.1.1")
+	g.probes["web"] = "ok"
+	g.quiet(25*time.Minute, "a relapse needs 30 stable minutes")
+	g.one(10*time.Minute, "恢复")
+}
+
+func TestAlertPlainHTTPOnlyInside(t *testing.T) {
+	for base, want := range map[string]bool{
+		"": true, "https://tg.example/": true, "http://127.0.0.1:8080": true, "http://10.0.0.5": true, "http://[::1]:80": true,
+		"http://localhost:81": true, "http://tgproxy:80": true, "http://tg.example": false, "http://8.8.8.8": false,
+	} {
+		if _, ok := normalizeAPIBase(base); ok != want {
+			t.Errorf("%q: ok = %v", base, ok)
+		}
+	}
+}

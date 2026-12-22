@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -38,6 +39,8 @@ const (
 	alertFlapStable     = 30 * time.Minute // 反复的对象要稳定这么久才通知恢复
 	alertHold           = 2 * time.Minute  // 等同一落地/节点的其他规则一起发，最多等这么久
 	alertPauseGap       = 2 * time.Minute  // 两轮检查隔了这么久，说明主控自己停过，按刚启动处理
+	alertCrashWindow    = 10 * time.Minute // 这段时间内自动重启满 alertCrashCount 次算反复崩溃，之后同样久没再重启才算好
+	alertCrashCount     = 3
 	alertRetryMin       = 15 * time.Second
 	alertRetryMax       = 5 * time.Minute
 	alertMinutesMax     = 120
@@ -95,7 +98,8 @@ type alertInfo struct {
 	Host     string `json:"host,omitempty"`      // 落地（或隧道出口）的展示名，同时用于合并
 	Affected int    `json:"affected,omitempty"`  // 节点掉线影响的规则数
 	Quota    int64  `json:"quota,omitempty"`
-	Ref      int64  `json:"ref,omitempty"` // 配额：对应的 quota_reset，重新开始计数后算新的一次
+	Target   string `json:"target,omitempty"` // 测活的一侧和目标地址，改了就是另一件事
+	Ref      int64  `json:"ref,omitempty"`    // 配额：对应的 quota_reset，重新开始计数后算新的一次
 }
 
 // alertIncident 是一次告警。DownSent/ClosedAt 只在 Telegram 确认收到后才写入。
@@ -143,6 +147,13 @@ type alertSnapshot struct {
 	nodes   int // 参与监测的节点总数
 }
 
+// alertRestarts 用自动重启次数识别反复崩溃：两次崩溃之间实例会显示 active。
+type alertRestarts struct {
+	count   int
+	recent  []time.Time // alertCrashWindow 内的重启
+	looping time.Time   // 反复崩溃从什么时候开始，零值表示没有
+}
+
 type Alerter struct {
 	store       *Store
 	path        string
@@ -154,8 +165,8 @@ type Alerter struct {
 	mu       sync.Mutex
 	db       alertDB
 	obs      map[string]*alertObs
-	restarts map[string]int // 上次看到的自动重启次数，用来识别反复崩溃；只在检查协程里访问
-	base     time.Time      // 从这一刻开始观测：启动、启用告警或主控停顿之后
+	restarts map[string]*alertRestarts // 只在检查协程里访问
+	base     time.Time                 // 从这一刻开始观测：启动、启用告警或主控停顿之后
 	lastTick time.Time
 	nextTry  time.Time
 	failures int
@@ -165,7 +176,7 @@ type Alerter struct {
 func NewAlerter(store *Store, path string) *Alerter {
 	al := &Alerter{
 		store: store, path: path, now: time.Now, client: newTelegramClient(),
-		obs: map[string]*alertObs{}, restarts: map[string]int{},
+		obs: map[string]*alertObs{}, restarts: map[string]*alertRestarts{},
 		db: alertDB{Config: defaultAlertConfig()},
 	}
 	if data, err := os.ReadFile(path); err == nil {
@@ -359,7 +370,7 @@ func (al *Alerter) collect(cfg *AlertConfig, now, base time.Time) *alertSnapshot
 			case al.localStatus != nil:
 				st = al.localStatus(r.Tag)
 			}
-			if ok, known := al.instanceOK(r.Tag, st); known && !stale {
+			if ok, known := al.instanceOK(r.Tag, st, now); known && !stale {
 				// 隧道规则还要看中转端的隧道进程；出口证书未就绪时没有这个进程，不算异常
 				if ok && r.TunnelExitID != 0 && node != nil {
 					if ts, has := node.rep.Tunnels[tunnelClientName(r.Tag)]; has && unitDown(ts.Active) {
@@ -370,15 +381,20 @@ func (al *Alerter) collect(cfg *AlertConfig, now, base time.Time) *alertSnapshot
 				if node != nil {
 					id = node.rep.At.Format(time.RFC3339Nano)
 				}
-				snap.samples[key] = alertSample{ok: ok, id: id}
+				sample := alertSample{ok: ok, id: id}
+				if rs := al.restarts[r.Tag]; !ok && rs != nil {
+					sample.since = rs.looping
+				}
+				snap.samples[key] = sample
 			}
 		}
 
 		// UDP-only 的测活只是参考，不告警
-		if _, _, soft, ok := ruleProbeTarget(r); cfg.Probe && ok && !soft {
+		if host, port, soft, ok := ruleProbeTarget(r); cfg.Probe && ok && !soft {
 			key := alertKindProbe + ":" + r.Tag
 			i := info
 			i.Kind = alertKindProbe
+			i.Target = fmt.Sprintf("%d>%d>%s:%d", r.NodeID, r.TunnelExitID, strings.ToLower(host), port)
 			snap.watched[key] = i
 			var p *ProbeResult
 			switch {
@@ -407,9 +423,9 @@ func unitDown(active string) bool {
 	return active != "" && active != "unknown" && active != "active"
 }
 
-// instanceOK 判断实例是否正常。自动重启次数比上一轮增加也算异常：反复崩溃的实例
-// 在两次崩溃之间会短暂显示 active。
-func (al *Alerter) instanceOK(tag string, st UnitStatus) (ok, known bool) {
+// instanceOK 判断实例是否正常。刚自动重启过、或者一直在反复重启，都算异常，
+// 即使这一刻显示 active。
+func (al *Alerter) instanceOK(tag string, st UnitStatus, now time.Time) (ok, known bool) {
 	if st.Active == "" || st.Active == "unknown" {
 		return false, false
 	}
@@ -417,9 +433,28 @@ func (al *Alerter) instanceOK(tag string, st UnitStatus) (ok, known bool) {
 	if err != nil {
 		return !unitDown(st.Active), true
 	}
-	last, had := al.restarts[tag]
-	al.restarts[tag] = n
-	return !unitDown(st.Active) && !(had && n > last), true
+	rs := al.restarts[tag]
+	if rs == nil || n < rs.count { // 第一次看到，或手动重启后计数归零
+		rs = &alertRestarts{count: n}
+		al.restarts[tag] = rs
+	}
+	restarted := n > rs.count
+	if restarted {
+		// 两轮之间可能重启了不止一次
+		for range min(n-rs.count, alertCrashCount) {
+			rs.recent = append(rs.recent, now)
+		}
+		rs.count = n
+	}
+	for len(rs.recent) > 0 && now.Sub(rs.recent[0]) > alertCrashWindow {
+		rs.recent = rs.recent[1:]
+	}
+	if len(rs.recent) == 0 {
+		rs.looping = time.Time{}
+	} else if rs.looping.IsZero() && len(rs.recent) >= alertCrashCount {
+		rs.looping = rs.recent[0]
+	}
+	return !unitDown(st.Active) && !restarted && rs.looping.IsZero(), true
 }
 
 // step 用一轮快照推进各对象的观测与告警状态。
@@ -431,16 +466,22 @@ func (al *Alerter) step(snap *alertSnapshot, now time.Time) {
 	}
 	al.lastTick, al.nodes = now, snap.nodes
 
-	for key := range al.obs {
-		if _, ok := snap.watched[key]; !ok || snap.frozen[key] {
+	for key, o := range al.obs {
+		if info, ok := snap.watched[key]; !ok || snap.frozen[key] {
 			delete(al.obs, key)
+		} else if o.info.Target != info.Target {
+			al.obs[key] = &alertObs{lastID: o.lastID} // 换了目标：重新累计，旧目标的那次结果也不算
 		}
 	}
 	for key, inc := range al.db.Incidents {
 		info, ok := snap.watched[key]
-		if !ok || (!inc.open() && now.Sub(inc.ClosedAt) > alertFlapWindow) || inc.Ref != info.Ref {
+		if !ok || inc.Ref != info.Ref || inc.Target != info.Target || (!inc.open() && al.forgetLocked(key, inc, now)) {
 			delete(al.db.Incidents, key)
 			continue
+		}
+		if snap.frozen[key] {
+			// 恢复还没通知，节点又看不到了：等它回来重新确认
+			inc.RecoveredAt, inc.UpReadyAt = time.Time{}, time.Time{}
 		}
 		if inc.open() {
 			affected := inc.Affected
@@ -475,6 +516,15 @@ func (al *Alerter) step(snap *alertSnapshot, now time.Time) {
 		}
 		al.advance(key, o, now)
 	}
+}
+
+// forgetLocked 报告已结束的告警是否过了识别反复的时间。窗口内开始、还没到通知条件的异常也算反复。
+func (al *Alerter) forgetLocked(key string, inc *alertIncident, now time.Time) bool {
+	if now.Sub(inc.ClosedAt) <= alertFlapWindow {
+		return false
+	}
+	o := al.obs[key]
+	return o == nil || o.bad == 0 || o.badSince.Sub(inc.ClosedAt) > alertFlapWindow
 }
 
 func (al *Alerter) advance(key string, o *alertObs, now time.Time) {
@@ -610,7 +660,18 @@ func normalizeAPIBase(s string) (string, bool) {
 		strings.ContainsAny(s, "?# \t\r\n") {
 		return "", false
 	}
+	if u.Scheme == "http" && !privateHost(u.Hostname()) {
+		return "", false // Token 在网址里，不能明文经过公网
+	}
 	return s, true
+}
+
+// privateHost：本机、内网地址，或没有点的主机名（如 docker 服务名）。
+func privateHost(host string) bool {
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+	}
+	return !strings.Contains(host, ".")
 }
 
 // UpdateConfig 校验并保存设置。返回的错误可以直接给用户看；internal 为 true 表示写盘失败。
@@ -626,7 +687,7 @@ func (al *Alerter) UpdateConfig(d alertConfigDTO) (internal bool, err error) {
 	}
 	base, ok := normalizeAPIBase(d.APIBase)
 	if !ok {
-		return false, errors.New("API 地址应以 https:// 或 http:// 开头，不带参数")
+		return false, errors.New("API 地址应以 https:// 开头，不带参数（http:// 只能用于本机或内网）")
 	}
 	next.APIBase = base
 	for _, m := range []int{next.NodeMinutes, next.RuleMinutes} {

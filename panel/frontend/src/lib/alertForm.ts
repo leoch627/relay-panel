@@ -22,7 +22,8 @@ export function alertFormError(f: AlertForm, s: AlertSettings): string | null {
   for (const m of [f.node_minutes, f.rule_minutes]) {
     if (!/^\d{1,3}$/.test(m.trim()) || +m < 1 || +m > 120) return "分钟数需在 1-120 之间";
   }
-  if (s.token_set && !token && f.api_base.trim().replace(/\/+$/, "") !== s.api_base) return "更换 API 地址时需要重新填写 Bot Token";
+  const base = f.api_base.trim().replace(/\/+$/, "") || "https://api.telegram.org";
+  if (s.token_set && !token && base !== s.api_base) return "更换 API 地址时需要重新填写 Bot Token";
   return null;
 }
 
