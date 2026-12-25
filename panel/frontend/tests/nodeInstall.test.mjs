@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import test from "node:test";
 import { loadTS } from "./load-ts.mjs";
 
 const { nodeInstallCommand } = await loadTS("../src/lib/nodeInstall.ts");
+// Docker 构建用的 Alpine 镜像没有 bash
+const shells = ["sh", "bash"].filter((s) => !spawnSync(s, ["-c", "true"]).error);
 const direct = { enabled: true, generated: true, fingerprint: "abc123", pin_recommended: true };
 
 test("direct self-signed HTTPS installs with the recommended fingerprint", () => {
@@ -43,7 +45,7 @@ curl() { case "$*" in *cdn-cgi*) ${trace} ;; *ipinfo*) ${info} ;; *) for a; do c
 bash() { :; }
 ${command}`], { encoding: "utf8" }).trim();
   const raw = "https://raw.githubusercontent.com/leoch627/relay-panel/main/panel_install.sh";
-  for (const shell of ["sh", "bash"]) {
+  for (const shell of shells) {
     assert.equal(run(shell, "printf 'ip=1\\nloc=CN\\ntls=x\\n'", "return 1"), `https://gh-proxy.com/${raw}`);
     assert.equal(run(shell, "return 1", "echo CN"), `https://gh-proxy.com/${raw}`);
     assert.equal(run(shell, "printf 'loc=HK\\n'", "echo CN"), raw);
@@ -64,7 +66,7 @@ sha256sum() { cat >/dev/null; return ${sumOk ? 0 : 1}; }
 bash() { echo run; }
 ${command}
 true`], { encoding: "utf8" }).trim().split("\n").join(" ");
-  for (const shell of ["sh", "bash"]) {
+  for (const shell of shells) {
     assert.equal(run(shell, true, true, true), "panel run");
     assert.equal(run(shell, false, true, true), "panel github run");
     assert.equal(run(shell, true, false, true), "panel github run");
