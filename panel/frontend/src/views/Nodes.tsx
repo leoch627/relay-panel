@@ -4,7 +4,7 @@ import { Cpu, Globe, HardDrive, KeyRound, Loader2, MoreHorizontal, Pencil, Plus,
 import { api, errMsg, type NodeInfo } from "@/api";
 import { escTime, fmtBytes, fmtRelative } from "@/lib/utils";
 import { usePolling } from "@/lib/usePolling";
-import { nodeInstallCommand, type TLSInfo, type TLSMode } from "@/lib/nodeInstall";
+import { nodeInstallCommand, panelInstallReady, type InstallInfo, type InstallSource, type TLSInfo, type TLSMode } from "@/lib/nodeInstall";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -101,6 +101,8 @@ export function Nodes() {
   const [adding, setAdding] = useState(false);
   const [panel, setPanel] = useState<Panel | null>(null);
   const [tlsMode, setTLSMode] = useState<TLSMode>("auto");
+  const [source, setSource] = useState<InstallSource>("panel");
+  const [installInfo, setInstallInfo] = useState<InstallInfo | null>(null);
   const [edit, setEdit] = useState<{ id: number; name: string; address: string; tunnelPort: string; tunnelReady: boolean } | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const request = useCallback(async (signal: AbortSignal) => {
@@ -115,12 +117,17 @@ export function Nodes() {
   const tls = data?.tls ?? null;
   const online = nodes?.filter((n) => n.online).length ?? 0;
 
-  const showInstall = (node: { name: string; key: string }, fresh = false) => { setTLSMode("auto"); setPanel({ kind: "install", node, fresh }); };
+  const showInstall = (node: { name: string; key: string }, fresh = false) => { setTLSMode("auto"); setSource("panel"); setInstallInfo(null); setPanel({ kind: "install", node, fresh });
+    api<InstallInfo>("/api/nodes/install").then(setInstallInfo)
+      .catch((e) => setInstallInfo({ script_sha256: "", clients: {}, error: errMsg(e) }));
+  };
+  const panelReady = panelInstallReady(installInfo);
+  const effectiveSource: InstallSource = installInfo && !panelReady ? "github" : source;
 
   let command = "";
   let commandError = "";
   if (panel?.kind === "install") {
-    try { command = nodeInstallCommand(location.origin, panel.node.key, tls, tlsMode); }
+    try { command = nodeInstallCommand(location.origin, panel.node.key, tls, tlsMode, effectiveSource, installInfo); }
     catch (e) { commandError = errMsg(e); }
   }
 
@@ -273,6 +280,19 @@ export function Nodes() {
             <DialogTitle>{panel?.kind === "install" && (panel.fresh ? `节点 ${panel.node.name} 已创建` : `安装命令 · ${panel.node.name}`)}</DialogTitle>
             <DialogDescription>在被控机上以 root 身份执行以下命令，完成后节点会自动上线。</DialogDescription>
           </DialogHeader>
+          <div className="space-y-2">
+            <Label>安装脚本和程序的来源</Label>
+            <Select value={effectiveSource} onValueChange={(v) => setSource(v as InstallSource)}>
+              <SelectTrigger><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="panel" disabled={!!installInfo && !panelReady}>本面板提供（推荐，节点不用连 GitHub）</SelectItem>
+                <SelectItem value="github">GitHub（国内 IP 自动走镜像）</SelectItem>
+              </SelectContent>
+            </Select>
+            <p className="text-xs text-muted-foreground">
+              {installInfo && !panelReady ? `面板暂时提供不了安装文件，已改用 GitHub：${installInfo.error || "未知原因"}` : "选本面板时，只有从面板下载失败才会改用 GitHub。"}
+            </p>
+          </div>
           {location.protocol === "https:" && (
             <div className="space-y-2">
               <Label>节点连接主控时的证书校验</Label>
@@ -287,7 +307,7 @@ export function Nodes() {
               <p className="text-xs text-muted-foreground">域名前有 HTTPS 反向代理时请选公共证书校验；仅在直连主控时固定源站指纹。</p>
             </div>
           )}
-          {commandError ? <p className="rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-[13px] text-destructive">{commandError}</p> : <CodeBlock code={command} />}
+          {commandError ? <p className="rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-[13px] text-destructive">{commandError}</p> : !installInfo && source === "panel" ? <Skeleton className="h-40 rounded-lg" /> : <CodeBlock code={command} />}
           <DialogFooter>
             <Button variant="outline" onClick={() => setPanel(null)}>完成</Button>
           </DialogFooter>

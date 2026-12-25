@@ -314,6 +314,10 @@ func main() {
 		api.alerter.localStatus = sd.Status
 	}
 	go api.alerter.Run()
+	api.clients = NewClientStore(api.updater, filepath.Join(filepath.Dir(paths.StateFile), "clients"))
+	if !*dryRun {
+		go api.clients.Warm()
+	}
 	mux := http.NewServeMux()
 	api.Register(mux)
 

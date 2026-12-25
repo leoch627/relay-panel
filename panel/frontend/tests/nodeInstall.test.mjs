@@ -39,14 +39,36 @@ test("generated shell assignments quote values", () => {
 test("script download uses the mirror only for mainland China IPs", () => {
   const command = nodeInstallCommand("https://panel.example", "secret", direct, "auto");
   const run = (shell, trace, info) => execFileSync(shell, ["-c", `
-curl() { case "$*" in *cdn-cgi*) ${trace} ;; *ipinfo*) ${info} ;; *) echo "$2" ;; esac; }
+curl() { case "$*" in *cdn-cgi*) ${trace} ;; *ipinfo*) ${info} ;; *) for a; do case "$a" in *panel_install.sh) case "$a" in *://*) echo "$a";; esac;; esac; done ;; esac; }
 bash() { :; }
 ${command}`], { encoding: "utf8" }).trim();
   const raw = "https://raw.githubusercontent.com/leoch627/relay-panel/main/panel_install.sh";
   for (const shell of ["sh", "bash"]) {
-    assert.equal(run(shell, "printf 'ip=1\\nloc=CN\\ntls=x\\n'", "return 1"), `https://ghfast.top/${raw}`);
-    assert.equal(run(shell, "return 1", "echo CN"), `https://ghfast.top/${raw}`);
+    assert.equal(run(shell, "printf 'ip=1\\nloc=CN\\ntls=x\\n'", "return 1"), `https://gh-proxy.com/${raw}`);
+    assert.equal(run(shell, "return 1", "echo CN"), `https://gh-proxy.com/${raw}`);
     assert.equal(run(shell, "printf 'loc=HK\\n'", "echo CN"), raw);
     assert.equal(run(shell, "return 1", "return 1"), raw);
   }
+});
+
+test("panel source verifies the script and only falls back to GitHub on failure", () => {
+  const sha = "a".repeat(64);
+  const info = { script_sha256: sha, clients: { arm64: "c".repeat(64), amd64: "b".repeat(64) } };
+  const command = nodeInstallCommand("https://panel.example", "secret", direct, "auto", "panel", info);
+  assert.match(command, /curl -fsSLk .*'https:\/\/panel\.example\/install\/panel_install\.sh'/);
+  assert.match(command, new RegExp(`PANEL_CLIENT_SHA256='amd64=${"b".repeat(64)},arm64=${"c".repeat(64)}'`));
+  assert.doesNotMatch(nodeInstallCommand("https://panel.example", "s", direct, "public", "panel", info), /-fsSLk/);
+  const run = (shell, panelOk, sumOk, githubOk) => execFileSync(shell, ["-c", `
+curl() { case "$*" in *panel.example*) echo panel; return ${panelOk ? 0 : 7} ;; *cdn-cgi*) echo loc=CN ;; *) echo "github"; return ${githubOk ? 0 : 7} ;; esac; }
+sha256sum() { cat >/dev/null; return ${sumOk ? 0 : 1}; }
+bash() { echo run; }
+${command}
+true`], { encoding: "utf8" }).trim().split("\n").join(" ");
+  for (const shell of ["sh", "bash"]) {
+    assert.equal(run(shell, true, true, true), "panel run");
+    assert.equal(run(shell, false, true, true), "panel github run");
+    assert.equal(run(shell, true, false, true), "panel github run");
+    assert.equal(run(shell, false, false, false), "panel github");
+  }
+  assert.doesNotMatch(nodeInstallCommand("https://panel.example", "s", direct, "public", "panel", { script_sha256: sha, clients: {} }), /install\/panel_install/);
 });

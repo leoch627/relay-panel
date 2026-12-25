@@ -31,6 +31,7 @@ type API struct {
 	prober  *Prober
 	updater *Updater
 	alerter *Alerter
+	clients *ClientStore
 	// autoNodeUpgrade：节点上报的版本低于主控时，自动下发升级到主控当前版本（PANEL_NODE_AUTO_UPGRADE=0 关闭）
 	autoNodeUpgrade bool
 }
@@ -948,6 +949,8 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/nodes/{id}", a.handleNodeUpdate)
 	mux.HandleFunc("DELETE /api/nodes/{id}", a.handleNodeDelete)
 	mux.HandleFunc("POST /api/nodes/{id}/key", a.handleNodeRegenKey)
+	mux.HandleFunc("GET /api/nodes/install", a.handleNodeInstallInfo)
+	mux.HandleFunc("GET /install/client/{arch}", a.handleClientDownload)
 	mux.HandleFunc("POST /api/nodes/upgrade", a.handleNodesUpgrade)
 	// 被控机专用（Bearer 节点密钥）
 	mux.HandleFunc("POST /api/node/pull", a.handleNodePull)

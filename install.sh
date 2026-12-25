@@ -51,7 +51,7 @@ detect_prebuilt_arch() {
 # ---------- GitHub 下载（国内 IP 自动走镜像） ----------
 # 国内：先镜像后直连；海外：只直连；查不到归属地：先直连后镜像。
 # GH_PROXY=https://前缀/ 指定镜像，GH_PROXY=none 关闭镜像。
-GH_MIRROR="https://ghfast.top/"
+GH_MIRRORS=(https://gh-proxy.com/ https://ghproxy.net/)   # 依次尝试
 GH_ROUTES=()
 GH_COUNTRY=""
 # 本机出口 IP 的国家代码，查不到时为 unknown
@@ -72,8 +72,8 @@ gh_routes() {
     esac
     gh_country
     case "$GH_COUNTRY" in
-        CN)      GH_ROUTES=("$GH_MIRROR" direct); echo "检测到国内 IP，GitHub 下载走镜像 $GH_MIRROR" >&2 ;;
-        unknown) GH_ROUTES=(direct "$GH_MIRROR") ;;
+        CN)      GH_ROUTES=("${GH_MIRRORS[@]}" direct); echo "检测到国内 IP，GitHub 下载走镜像 ${GH_MIRRORS[0]}" >&2 ;;
+        unknown) GH_ROUTES=(direct "${GH_MIRRORS[@]}") ;;
         *)       GH_ROUTES=(direct) ;;
     esac
 }
@@ -630,7 +630,7 @@ SERVICE_TEMPLATE="/etc/systemd/system/tcp-pool@.service"
 BIN="/root/tcp_pool"
 INSTALL_URL="${TCP_POOL_INSTALL_URL:-https://raw.githubusercontent.com/Xeloan/TCP-preconnection-relay/main/install.sh}"
 EDITOR_CMD="${EDITOR:-nano}"
-GH_MIRROR="https://ghfast.top/"
+GH_MIRRORS=(https://gh-proxy.com/ https://ghproxy.net/)   # 依次尝试
 GH_ROUTES=()
 
 GH_COUNTRY=""
@@ -652,8 +652,8 @@ gh_routes() {
     esac
     gh_country
     case "$GH_COUNTRY" in
-        CN)      GH_ROUTES=("$GH_MIRROR" direct); echo "检测到国内 IP，GitHub 下载走镜像 $GH_MIRROR" >&2 ;;
-        unknown) GH_ROUTES=(direct "$GH_MIRROR") ;;
+        CN)      GH_ROUTES=("${GH_MIRRORS[@]}" direct); echo "检测到国内 IP，GitHub 下载走镜像 ${GH_MIRRORS[0]}" >&2 ;;
+        unknown) GH_ROUTES=(direct "${GH_MIRRORS[@]}") ;;
         *)       GH_ROUTES=(direct) ;;
     esac
 }
