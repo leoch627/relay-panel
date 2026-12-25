@@ -36,15 +36,14 @@ export function RuleDetail({ rule: r, node, members }: { rule: Rule; node?: Node
       <Item k="配额">{r.traffic_quota_bytes ? `${fmtBytes(r.traffic_quota_bytes)}, 已用 ${((used / r.traffic_quota_bytes) * 100).toFixed(1)}%` : "不限"}</Item>
       <Item k="TCP 连接">{fmtNumber(s.conns)} 当前, {fmtNumber(s.conns_total)} 累计</Item>
       <Item k="UDP 会话">{fmtNumber(s.udp)} 当前, {fmtNumber(s.udp_total)} 累计</Item>
-      <Item k="统计时间">{s.t ? escTime(new Date(s.t * 1000).toISOString()) : "-"}</Item>
       <Item k="归属">{r.owner || "-"}</Item>
       {r.group && <Item k="组" className="sm:col-span-2">{r.group}: {members.map((m) => `${m.node_name}/${m.tag}`).join(", ")}</Item>}
       <Item k="探测" className="sm:col-span-2 xl:col-span-3" copy={r.probe?.err}>
         {pv ? <><span className={toneText[pv.tone]}>{r.probe?.err || pv.label}</span> <span className="text-muted-foreground">{escTime(r.probe?.at)}</span></> : "未探测"}
       </Item>
-      <Item k="高级参数" className="sm:col-span-2 xl:col-span-3">
-        {adv.length ? adv.map(([k, v]) => <span key={k} className="mr-3 inline-block" title={ADV.find((a) => a[0] === k)?.[1]}>{k}={v}</span>) : "默认"}
-      </Item>
+      {adv.length > 0 && <Item k="高级配置" className="sm:col-span-2 xl:col-span-3">
+        {adv.map(([k, v]) => <span key={k} className="mr-3 inline-block" title={ADV.find((a) => a[0] === k)?.[1]}>{k}={v}</span>)}
+      </Item>}
       {r.remark && <Item k="备注" className="sm:col-span-2 xl:col-span-3">{r.remark}</Item>}
     </dl>
   );

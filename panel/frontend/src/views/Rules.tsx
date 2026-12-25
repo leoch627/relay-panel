@@ -29,7 +29,7 @@ type StatusFilter = "all" | "running" | "stopped" | "issue";
 const STATUS_TABS: [StatusFilter, string][] = [["all", "全部"], ["running", "运行"], ["stopped", "停止"], ["issue", "异常"]];
 // 筛选 chip 直接往搜索框里写 token，可以和手写条件混用，也跟着 URL 一起保存
 const CHIPS: [string, string][] = [
-  ["proto:tcp", "TCP"], ["proto:udp", "UDP"], ["proxy:v1", "PROXY v1"], ["proxy:v2", "PROXY v2"], ["tunnel:on", "隧道"], ["limit:on", "限速"], ["quota:on", "配额"], ["probe:fail", "探测失败"],
+  ["proxy:on", "PROXY"], ["tunnel:on", "隧道"], ["limit:on", "限速"], ["quota:on", "配额"],
 ];
 const COLS_KEY = "relay-rules-columns";
 const SYNTAX = "node: port: rport: ip: host: tag: group: remark: owner: state: proto: proxy: tunnel: limit: quota: probe:  前加 - 取反，port 支持 20000-20100";
@@ -268,6 +268,8 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
     return () => window.removeEventListener("keydown", h);
   }, []);
 
+  // 没有规则用到的筛选项不显示
+  const usedChips = useMemo(() => new Set(CHIPS.filter(([t]) => rules.some((r) => matchQuery(r, parseQuery(t)))).map(([t]) => t)), [rules]);
   const filtering = !!q.trim() || status !== "all" || nodeFilter.length > 0;
   const toggleNode = (id: string) => patchView({ nodes: nodeFilter.includes(id) ? nodeFilter.filter((x) => x !== id) : [...nodeFilter, id] });
   const nodeLabel = nodeFilter.map((id) => (id === "0" ? "本机" : nodeMap.get(Number(id))?.name || `#${id}`)).join(", ");
@@ -314,7 +316,7 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
             {nodeFilter.length > 0 && <><DropdownMenuSeparator /><DropdownMenuItem onSelect={() => patchView({ nodes: [] })}>全部节点</DropdownMenuItem></>}
           </DropdownMenuContent>
         </DropdownMenu>
-        {CHIPS.map(([token, label]) => { const on = hasToken(q, token); return <button key={token} type="button" aria-pressed={on} title={token} onClick={() => patchView({ q: toggleToken(q, token) })} className={chipCls(on)}>{label}</button>; })}
+        {CHIPS.map(([token, label]) => { const on = hasToken(q, token); if (!on && !usedChips.has(token)) return null; return <button key={token} type="button" aria-pressed={on} title={token} onClick={() => patchView({ q: toggleToken(q, token) })} className={chipCls(on)}>{label}</button>; })}
         {filtering && <button type="button" onClick={clearFilters} className="h-6 shrink-0 px-1.5 text-[11px] text-muted-foreground hover:text-foreground">清除</button>}
       </div>
         <div className="ml-auto flex items-center gap-1.5">
@@ -370,7 +372,7 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
             <Button size="xs" variant="ghost" className="ml-auto" title="Esc" onClick={() => setSelected(new Set())}><X />取消</Button>
           </> : <>
             <span className="tabular">{rows.length}/{rules.length} 条</span>
-            <span className="ml-auto text-[11px] max-md:hidden">j/k 移动 · Enter 编辑 · F2 改监听 · 双击单元格直接改 · 空格 勾选 · c 复制入口</span>
+            <span className="ml-auto text-[11px] max-md:hidden" title="j/k 移动，Enter 编辑，F2 改监听，空格 勾选，c 复制入口，n 新建">双击单元格直接改</span>
           </>}
         </div>
       </div>

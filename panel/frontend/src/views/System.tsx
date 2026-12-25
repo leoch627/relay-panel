@@ -7,7 +7,7 @@ import { usePolling } from "@/lib/usePolling";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Meter, Skeleton } from "@/components/ui/misc";
-import { ErrorBanner } from "@/components/common";
+import { ErrorBanner, Fold } from "@/components/common";
 import { confirm } from "@/components/confirm";
 import { AlertCard } from "@/views/system/AlertCard";
 import { UpdateCard } from "@/views/system/UpdateCard";
@@ -80,6 +80,7 @@ function TuningPanel({ t, reload }: { t: TuningStatus; reload: () => void }) {
 }
 
 export function System() {
+  const [adv, setAdv] = useState(false);
   const request = useCallback((signal: AbortSignal) => api<{ tuning: TuningStatus; machine: MachineInfo }>("/api/system", { signal }), []);
   const { data, error, reload } = usePolling(request, 15000);
   return (
@@ -87,15 +88,14 @@ export function System() {
       <Toolbar title="系统调优" />
       <ErrorBanner message={error} />
       <div className="grid items-start gap-3 xl:grid-cols-2">
-        <div className="grid min-w-0 gap-3">
-          <UpdateCard />
-          {data ? <HostPanel m={data.machine} kernel={data.tuning.kernel} /> : !error && <Skeleton className="h-32" />}
-        </div>
-        <div className="grid min-w-0 gap-3">
-          <AlertCard />
-          {data ? <TuningPanel t={data.tuning} reload={reload} /> : !error && <Skeleton className="h-60" />}
-        </div>
+        <UpdateCard />
+        <AlertCard />
       </div>
+      <Fold className="mt-2" open={adv} onOpenChange={setAdv} note={!adv && data && !data.tuning.bbr_active ? "BBR 未启用" : undefined}>
+        <div className="mt-1 grid items-start gap-3 xl:grid-cols-2">
+          {data ? <><TuningPanel t={data.tuning} reload={reload} /><HostPanel m={data.machine} kernel={data.tuning.kernel} /></> : !error && <Skeleton className="h-60" />}
+        </div>
+      </Fold>
     </div>
   );
 }
