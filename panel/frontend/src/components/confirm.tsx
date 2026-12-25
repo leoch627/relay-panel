@@ -15,13 +15,11 @@ export function confirm(opts: ConfirmOptions): Promise<boolean> {
 }
 
 export function ConfirmHost() {
-  // 关闭后内容留到动画结束，避免弹窗消失前先变空
   const [cur, setCur] = useState<Pending | null>(null);
-  const [open, setOpen] = useState(false);
-  useEffect(() => { push = (p) => { setCur(p); setOpen(true); }; return () => { push = null; }; }, []);
-  const close = (ok: boolean) => { cur?.resolve(ok); setOpen(false); };
+  useEffect(() => { push = setCur; return () => { push = null; }; }, []);
+  const close = (ok: boolean) => { cur?.resolve(ok); setCur(null); };
   return (
-    <AlertDialog open={open} onOpenChange={(v) => { if (!v) close(false); }}>
+    <AlertDialog open={!!cur} onOpenChange={(open) => { if (!open) close(false); }}>
       <AlertDialogContent>
         <div className="space-y-2">
           <AlertDialogTitle>{cur?.title}</AlertDialogTitle>
@@ -30,7 +28,7 @@ export function ConfirmHost() {
         </div>
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
           <AlertDialogCancel onClick={() => close(false)}>取消</AlertDialogCancel>
-          <AlertDialogAction destructive={cur?.destructive} onClick={() => close(true)}>{cur?.confirmText || "确定"}</AlertDialogAction>
+          <AlertDialogAction destructive={cur?.destructive} onClick={() => close(true)}>{cur?.confirmText || "确认"}</AlertDialogAction>
         </div>
       </AlertDialogContent>
     </AlertDialog>

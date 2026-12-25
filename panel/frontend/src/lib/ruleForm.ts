@@ -1,6 +1,4 @@
-import type { Rule } from "@/api";
-
-// 规则表单与规则表用到的纯函数，单独放一个文件便于测试（只能 import type，否则测试加载不了）
+// 规则表单与规则表用到的纯函数，单独放一个文件便于测试（不要引入 @/ 别名）
 
 // 把粘贴进来的 "1.2.3.4:443"、"[2001:db8::1]:443"、"host.example:443" 拆成主机和端口。
 // 不带端口、裸 IPv6 或端口非法时返回 null，调用方保持原样。
@@ -62,8 +60,8 @@ export function rateToKBps(value: string, unit: RateUnit): number | null {
 // 正数但换算后取整为 0 时会变成"不限速"，要单独拦下
 export function rateError(value: string, unit: RateUnit): string | null {
   const kb = rateToKBps(value, unit);
-  if (kb === null) return "限速要填数字，不限速就留空";
-  if (kb === 0 && Number(value.trim()) > 0) return unit === "kbs" ? "限速最小 1 KB/s，不限速就留空" : "限速太小，最小 0.008 Mbps，不限速就留空";
+  if (kb === null) return "请输入非负数字";
+  if (kb === 0 && Number(value.trim()) > 0) return unit === "kbs" ? "限速最小 1 KB/s，填 0 或留空表示不限速" : "限速太小，最小约 0.008 Mbps（1 KB/s），填 0 或留空表示不限速";
   return null;
 }
 
@@ -131,153 +129,18 @@ export function listenersConflict(a: Listener, b: Listener): boolean {
   return x === y || x === "::" || y === "::" || (!isIPv6(x) && !isIPv6(y) && (isWildcardIP(x) || isWildcardIP(y)));
 }
 
-// ---------- 新建 / 编辑转发的表单 ----------
-
-export type Proto = "both" | "tcp" | "udp";
-
-export interface RuleForm {
-  tag: string; remark: string; listen_ip: string; listen_port: string;
-  /** 「地址:端口」；只转 UDP 时端口指 UDP 端口 */
-  target: string;
-  /** UDP 单独的端口，留空表示和 TCP 一样 */
-  udp_port: string;
-  proto: Proto;
-  /** 切到「只转 UDP」前的 TCP 端口，切回来时还原 */
-  tcp_port_memo: string;
-  /** 开隧道前的转发类型，关掉隧道时还原 */
-  proto_memo: Proto | "";
-  node_ids: string[];
-  rate_limit: string; rate_unit: RateUnit; quota_gb: string;
-  advanced: Record<string, string>;
-  proxy_protocol: string;
-  /** "0" 不走隧道，"" 已打开但还没选出口 */
-  tunnel_exit_id: string;
-}
-
-// 表单里显示不全的原值。对应的输入没动过时提交原值，避免只打开再保存就改了数据
-export interface RuleOrigin { target: string; host: string; port: string; quota_gb: string; quota_bytes: number }
-
-export const emptyRuleForm: RuleForm = {
-  tag: "", remark: "", listen_ip: "0.0.0.0", listen_port: "", target: "", udp_port: "", proto: "both",
-  tcp_port_memo: "", proto_memo: "", node_ids: [], rate_limit: "", rate_unit: "mbps", quota_gb: "",
-  advanced: {}, proxy_protocol: "0", tunnel_exit_id: "0",
-};
-export const emptyRuleOrigin: RuleOrigin = { target: "", host: "", port: "", quota_gb: "", quota_bytes: 0 };
-
-export const isPort = (s: string) => /^\d+$/.test(s) && +s >= 1 && +s <= 65535;
-
-export function joinHostPort(host: string, port: string): string {
-  const h = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-  return port ? `${h}:${port}` : h;
-}
-
-export type Target = { host: string; port: string; error?: undefined } | { error: string; host?: undefined; port?: undefined };
-
-export function parseTarget(input: string): Target {
-  // 中文输入法容易打出全角冒号和句号
-  const s = input.trim().replace(/：/g, ":").replace(/。/g, ".")
-    .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").replace(/[/?#].*$/, "").replace(/^.*@/, "");
-  if (!s) return { error: "填落地机的地址和端口，例如 1.2.3.4:443" };
-  if (/\s/.test(s)) return { error: "地址里有空格，删掉再试" };
-  const hp = splitHostPort(s);
-  if (hp) {
-    const ok = s.startsWith("[") ? /^[0-9a-f:.]+$/i.test(hp.host) && hp.host.includes(":") : /^[a-z0-9._-]+$/i.test(hp.host);
-    return ok ? { host: hp.host, port: String(Number(hp.port)) } : { error: "地址不对，要填 IP 或域名，例如 1.2.3.4:443" };
+// 远端地址粘贴成 host:port 后，端口写进对应协议：开了 TCP 就改 TCP 端口；只开 UDP 就改 UDP 端口。
+// 同时开 TCP 和 UDP 且 UDP 单独填了端口时保留 UDP 的设置，返回 keptUdp 提示用户。
+export interface RemotePorts { enable_tcp: boolean; enable_udp: boolean; remote_tcp_port: string; remote_udp_port: string }
+export function applyPastedPort<T extends RemotePorts>(f: T, port: string): { next: T; keptUdp: boolean } {
+  if (f.enable_tcp) {
+    // UDP 端口和原 TCP 端口一样时视为"跟随 TCP"，一起改
+    // UDP 关着时只改 TCP，保留 UDP 里原来的值，重新打开 UDP 时不会被悄悄改掉
+    if (!f.enable_udp) return { next: { ...f, remote_tcp_port: port }, keptUdp: false };
+    const follows = !f.remote_udp_port || Number(f.remote_udp_port) === Number(f.remote_tcp_port);
+    if (follows) return { next: { ...f, remote_tcp_port: port, remote_udp_port: f.remote_udp_port ? port : "" }, keptUdp: false };
+    return { next: { ...f, remote_tcp_port: port }, keptUdp: f.remote_udp_port !== port };
   }
-  if (!s.startsWith("[") && s.split(":").length > 2) return { error: "IPv6 地址要加方括号，例如 [2001:db8::1]:443" };
-  if (/^(\[[^\]]*\]|[^:[\]]+):.+$/.test(s)) return { error: "端口不对，要填 1 到 65535 的数字" };
-  return { error: "还差端口，例如 1.2.3.4:443" };
-}
-
-export function resolveTarget(f: RuleForm, origin: RuleOrigin): Target {
-  return origin.host && isPort(origin.port) && f.target === origin.target ? { host: origin.host, port: origin.port } : parseTarget(f.target);
-}
-
-// 和 utils 的 bytesToGBText 一样，最多 3 位小数
-const quotaText = (bytes: number) => (bytes ? String(Number((bytes / 1073741824).toFixed(3))) : "");
-
-export function fromRule(r: Rule, rules: Rule[], duplicate = false): { form: RuleForm; origin: RuleOrigin } {
-  const members = r.group ? rules.filter((x) => x.group === r.group) : [r];
-  const rate = rateFromKBps(r.rate_limit_kbps);
-  const tcp = r.enable_tcp && r.remote_tcp_port ? String(r.remote_tcp_port) : "";
-  const udp = r.enable_udp && r.remote_udp_port ? String(r.remote_udp_port) : "";
-  const port = r.enable_tcp ? tcp : udp;
-  const target = joinHostPort(r.remote_host, port);
-  const quota = quotaText(r.traffic_quota_bytes);
-  return {
-    form: {
-      ...emptyRuleForm,
-      tag: duplicate ? "" : r.tag, remark: r.remark, listen_ip: r.listen_ip,
-      listen_port: duplicate ? "" : String(r.listen_port),
-      target, udp_port: r.enable_tcp && udp !== tcp ? udp : "",
-      proto: r.enable_tcp ? (r.enable_udp ? "both" : "tcp") : "udp",
-      node_ids: [...new Set([r, ...members].map((x) => String(x.node_id)))],
-      rate_limit: rate.value, rate_unit: rate.unit, quota_gb: quota,
-      advanced: Object.fromEntries(Object.entries(r.advanced || {}).map(([k, v]) => [k, String(v)])),
-      proxy_protocol: String(r.proxy_protocol || 0),
-      tunnel_exit_id: String(r.tunnel_exit_id || 0),
-    },
-    origin: { target, host: r.remote_host, port, quota_gb: quota, quota_bytes: r.traffic_quota_bytes },
-  };
-}
-
-// 调用前要先通过校验；tag 单独传，新建时可能是自动生成的
-export function toBody(f: RuleForm, origin: RuleOrigin, tag: string) {
-  const t = resolveTarget(f, origin);
-  const port = Number(t.port) || 0;
-  const tcp = f.proto !== "udp", udp = f.proto !== "tcp";
-  return {
-    tag, remark: f.remark.trim(), listen_ip: f.listen_ip.trim(),
-    listen_port: Number(f.listen_port), remote_host: t.host || "",
-    remote_tcp_port: tcp ? port : 0,
-    remote_udp_port: !udp ? 0 : tcp ? Number(f.udp_port) || port : port,
-    enable_tcp: tcp, enable_udp: udp,
-    node_id: Number(f.node_ids[0]) || 0,
-    node_ids: f.node_ids.map((x) => Number(x) || 0),
-    rate_limit_kbps: rateToKBps(f.rate_limit, f.rate_unit) || 0,
-    traffic_quota_bytes: f.quota_gb === origin.quota_gb ? origin.quota_bytes : Math.round((parseFloat(f.quota_gb) || 0) * 1073741824),
-    proxy_protocol: tcp ? Number(f.proxy_protocol) || 0 : 0,
-    tunnel_exit_id: Number(f.tunnel_exit_id) || 0,
-    advanced: Object.fromEntries(Object.entries(f.advanced).filter(([, v]) => v !== "").map(([k, v]) => [k, parseInt(v, 10)])),
-  };
-}
-
-// 切换转发类型时，输入框里的端口跟着换成对应协议的端口
-export function withProto(f: RuleForm, proto: Proto): RuleForm {
-  if (proto === f.proto) return f;
-  const t = parseTarget(f.target);
-  if (t.error === undefined) {
-    if (proto === "udp" && isPort(f.udp_port)) {
-      return { ...f, proto, target: joinHostPort(t.host, f.udp_port), udp_port: "", tcp_port_memo: t.port };
-    }
-    if (f.proto === "udp" && f.tcp_port_memo) {
-      return { ...f, proto, target: joinHostPort(t.host, f.tcp_port_memo), udp_port: t.port === f.tcp_port_memo ? "" : t.port, tcp_port_memo: "" };
-    }
-  }
-  return { ...f, proto };
-}
-
-// 隧道只能转 TCP：打开时切成只转 TCP，关掉时还原
-export function withTunnel(f: RuleForm, exit: string): RuleForm {
-  if (exit === "0") return { ...(f.proto_memo ? withProto(f, f.proto_memo) : f), tunnel_exit_id: exit, proto_memo: "" };
-  return { ...withProto(f, "tcp"), tunnel_exit_id: exit, proto_memo: f.proto_memo || (f.proto === "tcp" ? "" : f.proto) };
-}
-
-/** 「更多设置」收起时的一句话，列出所有改过的项；全是默认时返回空串 */
-export function describeExtras(f: RuleForm, editing = false): string {
-  const adv = Object.values(f.advanced).filter((v) => v !== "").length;
-  const tunnel = f.tunnel_exit_id !== "0";
-  const ip = f.listen_ip.trim();
-  return [
-    Number(f.rate_limit) > 0 && `限速 ${f.rate_limit.trim()} ${RATE_UNITS.find((u) => u.value === f.rate_unit)?.label}`,
-    Number(f.quota_gb) > 0 && `流量上限 ${f.quota_gb.trim()} GB`,
-    f.proxy_protocol !== "0" && f.proto !== "udp" && "落地机能看到用户 IP",
-    tunnel && "已开隧道加密",
-    !tunnel && f.proto === "tcp" && "只转 TCP",
-    f.proto === "udp" && "只转 UDP",
-    f.proto === "both" && f.udp_port && `UDP 用 ${f.udp_port} 端口`,
-    !editing && f.tag.trim() && `名称 ${f.tag.trim()}`,
-    ip && ip !== "0.0.0.0" && `只用 ${ip} 接收`,
-    adv > 0 && `改过 ${adv} 项技术参数`,
-  ].filter(Boolean).join("，");
+  if (f.enable_udp) return { next: { ...f, remote_udp_port: port }, keptUdp: false };
+  return { next: { ...f, remote_tcp_port: port }, keptUdp: false };
 }

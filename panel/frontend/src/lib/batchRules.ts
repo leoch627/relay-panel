@@ -33,28 +33,27 @@ export function parseBatchRules(text: string, existingTags: Iterable<string>, no
     if (!line || line.startsWith("#")) return;
     const fail = (message: string) => errors.push(`第 ${index + 1} 行${message}`);
     const parts = line.split(/\s+/);
-    if (parts.length < 2) { fail("没写全，要有入口端口和落地机地址"); return; }
-    if (parts.length > 4) { fail("内容太多，一行只写一条"); return; }
+    if (parts.length < 2 || parts.length > 4) { fail("格式应为 [标签:]监听端口 远端地址 [远端端口] [tcp|udp|both]"); return; }
     const first = parts[0].split(":");
     let tag = first.length === 2 ? first[0] : "";
     const listenPort = port(first.length === 2 ? first[1] : parts[0]);
-    if (first.length > 2 || (first.length === 2 && !validTag.test(tag))) { fail("的名称只能用字母、数字、- 和 _，最多 32 个字"); return; }
-    if (listenPort === null) { fail("的入口端口不对，要填 1 到 65535 的数字"); return; }
-    if (tag && used.has(tag)) { fail(`的名称 ${tag} 已经用过了，换一个`); return; }
+    if (first.length > 2 || (first.length === 2 && !validTag.test(tag))) { fail("标签只能包含字母、数字、下划线或横杠，长度 1-32"); return; }
+    if (listenPort === null) { fail("监听端口需在 1-65535"); return; }
+    if (tag && used.has(tag)) { fail(`标签 ${tag} 已存在或重复`); return; }
     let remotePort = listenPort;
     let proto = "both";
     if (parts[2]) {
       if (protocol.test(parts[2])) {
-        if (parts[3]) { fail("的 tcp、udp 要写在最后"); return; }
+        if (parts[3]) { fail("协议后不应再有参数"); return; }
         proto = parts[2].toLowerCase();
       } else {
         const parsed = port(parts[2]);
-        if (parsed === null) { fail("的落地机端口不对，要填 1 到 65535 的数字"); return; }
+        if (parsed === null) { fail("远端端口需在 1-65535，或填写 tcp/udp/both"); return; }
         remotePort = parsed;
         if (parts[3]) proto = parts[3].toLowerCase();
       }
     }
-    if (!protocol.test(proto)) { fail("最后只能写 tcp、udp 或 both"); return; }
+    if (!protocol.test(proto)) { fail("协议仅支持 tcp、udp 或 both"); return; }
     if (!tag) {
       while (reserved.has(`B${auto}`)) auto++;
       tag = `B${auto++}`;

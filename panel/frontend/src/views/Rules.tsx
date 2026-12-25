@@ -1,17 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
-  ArrowDown, ArrowLeftRight, ArrowRight, ArrowUp, ArrowUpDown, ChevronDown, Copy, CopyPlus, FileDown, FileUp, ListPlus, MoreHorizontal, Pause, Pencil, Play, Plus,
-  ScrollText, Search, Trash2, X,
+  ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, ChevronDown, Copy, FileDown, FileUp, Link2, ListPlus, MoreHorizontal, Pause, Pencil, Play, Plus,
+  ScrollText, Search, Server, Trash2, X, ArrowLeftRight,
 } from "lucide-react";
-import { api, type NodeInfo, type Rule } from "@/api";
-import { cn, escTime, fmtBytes } from "@/lib/utils";
+import { api, errMsg, type NodeInfo, type Rule } from "@/api";
+import { cn, escTime, fmtBytes, fmtRate } from "@/lib/utils";
 import { usePolling } from "@/lib/usePolling";
-import { useMedia, WIDE } from "@/lib/useMedia";
 import { readHashParams, writeHashParams } from "@/lib/route";
-import { sortRules, type SortDir, type SortKey } from "@/lib/ruleForm";
+import { entryAddress, sortRules, type SortDir, type SortKey } from "@/lib/ruleForm";
 import { ruleDestinations } from "@/lib/ruleDestinations";
-import { isHalted, toneText } from "@/lib/ruleState";
+import { isHalted, probeView, ruleState, toneText } from "@/lib/ruleState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -25,96 +24,97 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { EmptyState, ErrorBanner, PageHeader, StatusLabel, copyText } from "@/components/common";
+import { EmptyState, ErrorBanner, PageHeader, StatusDot, StatusLabel, copyText, nodeTone } from "@/components/common";
 import { confirm } from "@/components/confirm";
 import { RuleSheet, type SheetMode } from "@/views/rules/RuleSheet";
 import { BatchDialog, ImportDialog, LogsDialog } from "@/views/rules/dialogs";
-import { cutOff, hostPort, isOffline, nodeLabel, plainError, rateLabel, ruleEntry, ruleView, usedBytes } from "@/views/rules/ruleView";
 
 type StatusFilter = "all" | "running" | "stopped" | "issue";
 const STATUS_FILTERS: StatusFilter[] = ["all", "running", "stopped", "issue"];
-const SORT_LABEL: Record<SortKey, string> = { tag: "名称", node: "中转机", port: "入口端口", latency: "延迟", traffic: "流量" };
-const SORT_KEYS = Object.keys(SORT_LABEL) as SortKey[];
-type Sort = { key: SortKey | null; dir: SortDir };
+const SORT_KEYS: SortKey[] = ["tag", "port", "traffic", "latency", "node"];
 
-const goNodes = () => { location.hash = "#/nodes"; };
-const overQuota = (r: Rule) => r.over_quota || !!r.stats?.over_quota;
-const entryLabel = (r: Rule) => `${nodeLabel(r)} 的 ${r.listen_port} 端口`;
-
-async function copyEntry(r: Rule, node: NodeInfo | undefined, isAdmin: boolean) {
-  const addr = ruleEntry(r, node);
-  if (addr) { await copyText(addr); return; }
-  toast.warning(`${nodeLabel(r)} 还没填入口地址`, {
-    description: isAdmin ? "填上它的公网 IP 或域名，就能复制了。" : "让管理员填上它的公网 IP 或域名，就能复制了。",
-    action: isAdmin ? { label: "去填写", onClick: goNodes } : undefined,
-  });
+// 入口地址：节点设置了入口地址就用它；否则用具体的监听 IP；本机规则监听全部网卡时退回到面板域名
+function ruleEntry(r: Rule, node?: NodeInfo) {
+  return r.node_id === 0
+    ? entryAddress(r.listen_ip, r.listen_port, undefined, location.hostname)
+    : entryAddress(r.listen_ip, r.listen_port, node?.address);
 }
 
-function SortButton({ k, sort, onSort }: { k: SortKey; sort: Sort; onSort: (k: SortKey) => void }) {
+async function copyEntry(r: Rule, node?: NodeInfo) {
+  const addr = ruleEntry(r, node);
+  if (!addr) {
+    toast.warning(`节点 ${r.node_name} 还没有设置入口地址`, { description: "到「节点」页点节点右上角的 ··· →「编辑节点」填上公网 IP 或域名，之后就能一键复制。" });
+    return;
+  }
+  await copyText(addr);
+}
+
+function SortHead({ label, k, sort, onSort, className }: { label: string; k: SortKey; sort: { key: SortKey | null; dir: SortDir }; onSort: (k: SortKey) => void; className?: string }) {
   const active = sort.key === k;
   const Icon = !active ? ArrowUpDown : sort.dir === "asc" ? ArrowUp : ArrowDown;
   return (
-    <button type="button" onClick={() => onSort(k)} aria-label={`按${SORT_LABEL[k]}排序`} className={cn("-ml-1 inline-flex items-center gap-1 rounded px-1 py-0.5 hover:text-foreground", active && "text-foreground")}>
-      {SORT_LABEL[k]}<Icon className={cn("h-3 w-3", !active && "opacity-40")} />
-    </button>
+    <TableHead className={className} aria-sort={active ? (sort.dir === "asc" ? "ascending" : "descending") : undefined}>
+      <button type="button" onClick={() => onSort(k)} className={cn("-ml-1 inline-flex items-center gap-1 rounded px-1 py-0.5 hover:text-foreground", active && "text-foreground")}>
+        {label}<Icon className={cn("h-3 w-3", !active && "opacity-40")} />
+      </button>
+    </TableHead>
   );
 }
 
-function RouteLine({ rule }: { rule: Rule }) {
-  const dests = ruleDestinations(rule);
-  const only = rule.enable_tcp !== rule.enable_udp ? (rule.enable_tcp ? "仅 TCP" : "仅 UDP") : null;
-  const realIP = rule.enable_tcp && (rule.proxy_protocol || 0) > 0;
+const overQuota = (r: Rule) => r.over_quota || !!r.stats?.over_quota;
+
+function NodeCell({ rule, node }: { rule: Rule; node?: NodeInfo }) {
+  if (rule.node_id === 0) {
+    return <span className="inline-flex items-center gap-1.5 text-[13px]"><Server className="h-3.5 w-3.5 text-primary" />本机</span>;
+  }
   return (
-    <div className="min-w-0 space-y-1.5">
-      <div className="flex min-w-0 items-start gap-2 text-[13px]">
-        <span className="min-w-0 max-w-[55%] break-words"><span className="mr-1.5">{nodeLabel(rule)}</span><span className="font-mono text-xs">{rule.listen_port}</span></span>
-        <ArrowRight aria-label="转到" className="mt-[3px] h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-        <div className="min-w-0 flex-1 space-y-0.5 font-mono text-xs leading-5">
-          {dests.map((d) => (
-            <div key={d.key} className="break-all">{hostPort(d.host, d.port)}{dests.length > 1 && <span className="ml-1.5 font-sans text-muted-foreground">{d.protocols.join("、")}</span>}</div>
-          ))}
-        </div>
-      </div>
-      {(only || rule.tunnel || realIP) && (
-        <div className="flex flex-wrap gap-1">
-          {only && <Badge variant="secondary" className="font-normal">{only}</Badge>}
-          {rule.tunnel && <Tooltip content={`加密后经 ${rule.tunnel.exit_name} 出去`}><Badge variant="secondary" className="font-normal">隧道加密</Badge></Tooltip>}
-          {realIP && <Tooltip content="落地机能看到用户的真实 IP"><Badge variant="secondary" className="font-normal">真实 IP</Badge></Tooltip>}
-        </div>
-      )}
-    </div>
+    <span className="inline-flex max-w-40 items-center gap-2 text-[13px]">
+      {node ? <StatusDot tone={nodeTone(node)} /> : <StatusDot tone="secondary" />}
+      <span className="truncate">{rule.node_name}</span>
+    </span>
   );
 }
 
-function StatusCell({ rule, isAdmin, onFix }: { rule: Rule; isAdmin: boolean; onFix: (act: "nodes" | "edit" | "start" | "logs") => void }) {
-  const v = ruleView(rule);
-  const started = v.live && rule.status.started_at ? `${escTime(rule.status.started_at)} 启动` : undefined;
-  const fix = v.fix && (v.fix.act !== "nodes" || isAdmin) ? v.fix : null;
+function RouteCell({ rule, node }: { rule: Rule; node?: NodeInfo }) {
+  const wildcard = rule.listen_ip === "0.0.0.0" || rule.listen_ip === "::";
+  const entry = ruleEntry(rule, node);
   return (
-    <div>
-      <Tooltip content={started}>
-        <span>
-          <StatusLabel tone={v.tone} live={v.live} className={v.group === "issue" ? cn("font-medium", toneText[v.tone]) : undefined}>
-            <span>{v.label}{v.detail && <span className={cn("tabular ml-1.5 text-xs", toneText[v.detailTone || "secondary"])}>{v.detail}</span>}</span>
-          </StatusLabel>
-        </span>
+    <div className="flex items-center gap-2.5 font-mono text-xs">
+      <Tooltip content={entry ? `点击复制入口 ${entry}` : "点击复制入口地址"}>
+        <button type="button" onClick={() => copyEntry(rule, node)} className="whitespace-nowrap rounded-md bg-muted px-1.5 py-0.5 text-foreground transition-colors hover:bg-primary/10 hover:text-primary">{wildcard ? "" : rule.listen_ip}:{rule.listen_port}</button>
       </Tooltip>
-      {fix && <button type="button" onClick={() => onFix(fix.act)} className="ml-4 mt-0.5 block text-xs text-primary underline-offset-4 hover:underline max-xl:py-1">{fix.label}</button>}
+      <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+      <div className="min-w-0 space-y-1">
+        {ruleDestinations(rule).map((d) => (
+          <div key={d.key} className="flex items-center gap-1.5">
+            <span className="max-w-[14rem] truncate">{d.host}:{d.port}</span>
+            {d.protocols.map((p) => <Badge key={p} variant={p === "TCP" ? "info" : "warning"} className="px-1 py-0 font-sans text-[10px]">{p}</Badge>)}
+            {rule.tunnel && (
+              <Tooltip content={rule.tunnel.active === "waiting" ? `等待出口节点 ${rule.tunnel.exit_name} 上报隧道证书` : rule.tunnel.active === "active" ? `经 TLS 隧道由 ${rule.tunnel.exit_name} 出口` : `TLS 隧道客户端未运行（${rule.tunnel.active}），出口 ${rule.tunnel.exit_name}`}>
+                <Badge variant={rule.tunnel.active === "active" ? "secondary" : "warning"} className="px-1 py-0 font-sans text-[10px]">TLS → {rule.tunnel.exit_name}</Badge>
+              </Tooltip>
+            )}
+            {rule.enable_tcp && (rule.proxy_protocol || 0) > 0 && d.protocols.includes("TCP") && (
+              <Tooltip content="TCP 连接向落地机发送 PROXY 头以传递用户真实 IP"><Badge variant="secondary" className="px-1 py-0 font-sans text-[10px]">PROXY v{rule.proxy_protocol}</Badge></Tooltip>
+            )}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
 
-function Traffic({ rule }: { rule: Rule }) {
-  const used = usedBytes(rule);
+function TrafficCell({ rule }: { rule: Rule }) {
+  const used = (rule.stats?.up || 0) + (rule.stats?.down || 0);
   const quota = rule.traffic_quota_bytes || 0;
   return (
-    <div className="min-w-28 space-y-1.5">
-      <div className="tabular whitespace-nowrap text-xs">
+    <div className="w-32 space-y-1.5">
+      <div className="tabular flex items-baseline justify-between gap-2 text-xs">
         <span className="font-medium">{fmtBytes(used)}</span>
-        {quota > 0 && <span className="text-muted-foreground"> / {fmtBytes(quota)}</span>}
+        {quota > 0 && <span className="text-muted-foreground">/ {fmtBytes(quota)}</span>}
       </div>
       {quota > 0 && <Meter value={(used / quota) * 100} />}
-      {rule.rate_limit_kbps > 0 && <div className="whitespace-nowrap text-[11px] text-muted-foreground">限速 {rateLabel(rule.rate_limit_kbps)}</div>}
+      {rule.rate_limit_kbps > 0 && <div className="text-[11px] text-muted-foreground">限速 {fmtRate(rule.rate_limit_kbps)}</div>}
     </div>
   );
 }
@@ -130,13 +130,11 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
   const [q, setQ] = useState(initial.get("q") || "");
   const [status, setStatus] = useState<StatusFilter>(STATUS_FILTERS.includes(initial.get("status") as StatusFilter) ? initial.get("status") as StatusFilter : "all");
   const [nodeFilter, setNodeFilter] = useState(initial.get("node") || "all");
-  const [sort, setSort] = useState<Sort>(() => {
+  const [sort, setSort] = useState<{ key: SortKey | null; dir: SortDir }>(() => {
     const [k, d] = (initial.get("sort") || "").split(".");
     return SORT_KEYS.includes(k as SortKey) ? { key: k as SortKey, dir: d === "desc" ? "desc" : "asc" } : { key: null, dir: "asc" };
   });
   const [busy, setBusy] = useState(false);
-  const [openNew, setOpenNew] = useState(initial.get("new") === "1");
-  const wide = useMedia(WIDE);
   const searchRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -187,17 +185,17 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
 
   const counts = useMemo(() => {
     const c = { all: rules.length, running: 0, stopped: 0, issue: 0 };
-    for (const r of rules) c[ruleView(r).group]++;
+    for (const r of rules) c[ruleState(r).group]++;
     return c;
   }, [rules]);
 
   const filtered = useMemo(() => {
     const s = q.trim().toLowerCase();
     return sortRules(rules.filter((r) => {
-      if (status !== "all" && ruleView(r).group !== status) return false;
+      if (status !== "all" && ruleState(r).group !== status) return false;
       if (nodeFilter !== "all" && String(r.node_id) !== nodeFilter) return false;
       if (!s) return true;
-      return [r.tag, r.group, r.remark, r.remote_host, String(r.listen_port), nodeLabel(r), r.node_name, r.owner].some((x) => x?.toLowerCase().includes(s));
+      return [r.tag, r.group, r.remark, r.remote_host, String(r.listen_port), r.node_name, r.owner].some((x) => x?.toLowerCase().includes(s));
     }), sort.key, sort.dir);
   }, [rules, q, status, nodeFilter, sort]);
 
@@ -217,44 +215,30 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
 
   const runBatch = async (action: "start" | "stop" | "delete") => {
     if (!selected.size) return;
-    const picked = rules.filter((r) => selected.has(r.tag));
-    const names = picked.slice(0, 5).map((r) => r.tag).join("、") + (picked.length > 5 ? ` 等 ${picked.length} 条` : "");
-    if (action === "delete" && !(await confirm({ title: `删除 ${picked.length} 条转发？`, description: `${names}\n${cutOff(picked)}删除后不能恢复。`, confirmText: `删除 ${picked.length} 条`, destructive: true }))) return;
-    if (action === "stop" && !(await confirm({ title: `停止 ${picked.length} 条转发？`, description: `${names}\n${cutOff(picked)}之后可以随时再启动。`, confirmText: `停止 ${picked.length} 条` }))) return;
-    const full = picked.filter(overQuota).length;
-    if (action === "start" && full > 0 &&
-      !(await confirm({ title: `启动 ${picked.length} 条转发？`, description: `其中 ${full} 条流量用完了，启动后已用流量会清零重新算。`, confirmText: "清零并启动" }))) return;
+    if (action === "delete" && !(await confirm({ title: `删除 ${selected.size} 条转发？`, description: "本机实例会立即停止；远端规则在节点下次轮询时清理。此操作不可撤销。", confirmText: "删除", destructive: true }))) return;
+    if (action === "stop" && !(await confirm({ title: `停止 ${selected.size} 条转发？`, description: "这些端口上的连接会被断开，之后可以随时再启动。", confirmText: "停止" }))) return;
+    if (action === "start" && rules.some((r) => selected.has(r.tag) && overQuota(r)) &&
+      !(await confirm({ title: "包含已超配额的转发", description: "重新启动会清零这些实例的用量并重新计算配额，确认继续？", confirmText: "继续启动" }))) return;
     setBusy(true);
     try {
       const res = await api<{ done: number; skipped: number; error?: string }>("/api/rules/batch", { body: { tags: [...selected], action } });
-      const verb = { start: "启动", stop: "停止", delete: "删除" }[action];
-      toast[res.error || res.skipped ? "warning" : "success"](`已${verb} ${res.done} 条${res.skipped ? `，${res.skipped} 条没成功` : ""}`, { description: res.error ? plainError(res.error) : undefined });
+      toast[res.error ? "warning" : "success"](`批量操作完成：${res.done} 成功${res.skipped ? `，${res.skipped} 跳过` : ""}`, { description: res.error || undefined });
       setSelected(new Set()); reload();
-    } catch (e) { toast.error(plainError(e)); } finally { setBusy(false); }
-  };
-
-  const act = async (r: Rule, action: "start" | "stop") => {
-    try {
-      await api(`/api/rules/${encodeURIComponent(r.tag)}/${action}`, { method: "POST" });
-      const verb = action === "start" ? "启动" : "停止";
-      if (isOffline(r)) toast.warning(`${nodeLabel(r)} 现在离线`, { description: `等它重新连上，${r.tag} 就会${verb}。` });
-      else toast.success(r.node_id === 0 ? `${r.tag} 已${verb}` : `${r.tag} 几秒后${verb}`);
-      reload();
-    } catch (e) { toast.error(plainError(e)); }
-  };
-
-  const startRule = async (r: Rule) => {
-    // 后端启动时总会清零已用流量，设了上限的要先说明
-    if ((overQuota(r) || (!isHalted(r) && r.traffic_quota_bytes > 0)) &&
-      !(await confirm({ title: `重新启动 ${r.tag}？`, description: `${overQuota(r) ? "流量已经用完。" : ""}启动后已用流量会清零重新算。`, confirmText: "清零并启动" }))) return;
-    await act(r, "start");
+    } catch (e) { toast.error(errMsg(e)); } finally { setBusy(false); }
   };
 
   const toggleRule = async (r: Rule) => {
-    if (isHalted(r)) return startRule(r);
+    const action = isHalted(r) ? "start" : "stop";
     // 停止会立刻断开正在使用这条转发的用户，和行首勾选框也挨得近，先确认一下
-    if (!(await confirm({ title: `停止 ${r.tag}？`, description: `${cutOff([r], `连 ${entryLabel(r)}的用户`)}\n之后可以随时再启动。`, confirmText: "停止" }))) return;
-    await act(r, "stop");
+    if (action === "stop" &&
+      !(await confirm({ title: `停止转发 ${r.tag}？`, description: `监听 :${r.listen_port} 上的连接会被断开，之后可以随时再启动。`, confirmText: "停止" }))) return;
+    if (action === "start" && overQuota(r) &&
+      !(await confirm({ title: `重新启动 ${r.tag}？`, description: "该转发已达流量配额。重新启动会清零实例用量并重新计算配额。", confirmText: "重新启动" }))) return;
+    try {
+      await api(`/api/rules/${encodeURIComponent(r.tag)}/${action}`, { method: "POST" });
+      toast.success(action === "start" ? `已下发启动：${r.tag}` : `已下发停止：${r.tag}`);
+      reload();
+    } catch (e) { toast.error(errMsg(e)); }
   };
 
   const groupCounts = useMemo(() => {
@@ -265,17 +249,17 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
   const groupSize = (r: Rule) => (r.group ? groupCounts.get(r.group) || 1 : 1);
 
   const delGroup = async (r: Rule) => {
-    const members = rules.filter((x) => x.group === r.group);
-    if (!(await confirm({ title: `删除整组 ${r.group}？`, description: `${members.map(nodeLabel).join("、")} 上的 ${members.length} 条都会删掉。${cutOff(members)}\n删除后不能恢复。`, confirmText: `删除 ${members.length} 条`, destructive: true }))) return;
-    try { await api(`/api/rules/${encodeURIComponent(r.tag)}?group=1`, { method: "DELETE" }); toast.success(`已删除整组 ${r.group}`); reload(); }
-    catch (e) { toast.error(plainError(e)); }
+    const n = groupSize(r);
+    if (!(await confirm({ title: `删除整组 ${r.group}？`, description: `会删除这组在 ${n} 台节点上的全部转发（${r.remote_host} 的同一份配置）。此操作不可撤销。`, confirmText: `删除 ${n} 条`, destructive: true }))) return;
+    try { await api(`/api/rules/${encodeURIComponent(r.tag)}?group=1`, { method: "DELETE" }); toast.success(`已删除规则组 ${r.group}`); reload(); }
+    catch (e) { toast.error(errMsg(e)); }
   };
 
   const del = async (r: Rule) => {
-    const others = groupSize(r) > 1 ? `\n只删 ${nodeLabel(r)} 这台，同组其他中转机不受影响。` : "";
-    if (!(await confirm({ title: `删除 ${r.tag}？`, description: `${cutOff([r], `连 ${entryLabel(r)}的用户`)}${others}\n删除后不能恢复。`, confirmText: "删除", destructive: true }))) return;
+    const where = (r.node_id === 0 ? "本机实例会立即停止并清理。" : "远端规则会在节点下次轮询时自动清理实例。") + (groupSize(r) > 1 ? `\n只删除这台节点上的实例，规则组 ${r.group} 的其他节点不受影响。` : "");
+    if (!(await confirm({ title: `删除转发 ${r.tag}？`, description: `监听 ${r.listen_ip}:${r.listen_port} → ${r.remote_host}\n${where}`, confirmText: "删除", destructive: true }))) return;
     try { await api(`/api/rules/${encodeURIComponent(r.tag)}`, { method: "DELETE" }); toast.success(`已删除 ${r.tag}`); reload(); }
-    catch (e) { toast.error(plainError(e)); }
+    catch (e) { toast.error(errMsg(e)); }
   };
 
   const exportRules = async () => {
@@ -290,156 +274,28 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-      toast.success(`已导出 ${d.rules.length} 条转发`);
-    } catch (e) { toast.error(plainError(e)); }
+      toast.success(`已导出 ${d.rules.length} 条规则`);
+    } catch (e) { toast.error(errMsg(e)); }
   };
 
   const openSheet = (mode: SheetMode, rule: Rule | null = null) => setSheet({ open: true, mode, rule });
-  // 从「去新建转发」跳过来：等机器和转发都读到了再打开，才能选好机器和空闲端口
-  if (openNew && data) { setOpenNew(false); openSheet("create"); }
-  const manyOwners = useMemo(() => new Set(rules.map((r) => r.owner)).size > 1, [rules]);
-  const clearFilters = () => { setQ(""); setStatus("all"); setNodeFilter("all"); };
-
-  const fix = (r: Rule, how: "nodes" | "edit" | "start" | "logs") => {
-    if (how === "nodes") goNodes();
-    else if (how === "edit") openSheet("edit", r);
-    else if (how === "logs") setLogsRule(r);
-    else void startRule(r);
-  };
-
-  const nameBlock = (r: Rule) => (
-    <button type="button" className="group block min-w-0 max-w-full text-left" onClick={() => openSheet("edit", r)}>
-      <span className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
-        <span className="break-all font-medium group-hover:text-primary">{r.tag}</span>
-        {groupSize(r) > 1 && <Badge variant="secondary" className="font-normal">{groupSize(r)} 台一起改</Badge>}
-      </span>
-      {r.remark && <span className="block truncate text-xs text-muted-foreground">{r.remark}</span>}
-      {manyOwners && <span className="block truncate text-xs text-muted-foreground">用户：{r.owner}{r.my_rule && "（我）"}</span>}
-    </button>
-  );
-
-  const actions = (r: Rule, card = false) => {
-    const halted = isHalted(r);
-    const label = halted ? "启动" : "停止";
-    return (
-      <div className={cn("flex items-center gap-1", card ? "gap-2" : "justify-end")}>
-        <Button size="sm" variant="outline" className={card ? "h-10 flex-1" : "px-2.5"} onClick={() => copyEntry(r, nodeMap.get(r.node_id), isAdmin)}><Copy />复制入口地址</Button>
-        <Tooltip content={card ? undefined : label}>
-          <Button size={card ? "sm" : "icon-sm"} variant={card ? "outline" : "ghost"} onClick={() => toggleRule(r)} className={cn(card && "h-10", halted ? "text-success hover:text-success" : "text-muted-foreground hover:text-warning")}>
-            {halted ? <Play /> : <Pause />}<span className={card ? undefined : "sr-only"}>{label}</span>
-          </Button>
-        </Tooltip>
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button size="icon-sm" variant={card ? "outline" : "ghost"} className={cn("text-muted-foreground", card && "h-10 w-10")}><MoreHorizontal /><span className="sr-only">更多</span></Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-44">
-            <DropdownMenuItem onSelect={() => openSheet("edit", r)}><Pencil />编辑</DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => openSheet("duplicate", r)}><CopyPlus />照这条再建一条</DropdownMenuItem>
-            {r.node_id === 0 && <DropdownMenuItem onSelect={() => setLogsRule(r)}><ScrollText />运行日志</DropdownMenuItem>}
-            <DropdownMenuSeparator />
-            <DropdownMenuItem destructive onSelect={() => del(r)}><Trash2 />{groupSize(r) > 1 ? "删除这台" : "删除"}</DropdownMenuItem>
-            {groupSize(r) > 1 && <DropdownMenuItem destructive onSelect={() => delGroup(r)}><Trash2 />删除整组</DropdownMenuItem>}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </div>
-    );
-  };
-
-  let list: ReactNode;
-  if (!data) {
-    list = <div className="space-y-3 p-4">{Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-12" />)}</div>;
-  } else if (rules.length === 0) {
-    list = <EmptyState icon={ArrowLeftRight} title="还没有转发" description="选一台中转机，填上落地机地址就能用。" action={<Button size="sm" onClick={() => openSheet("create")}><Plus />新建转发</Button>} />;
-  } else if (filtered.length === 0) {
-    const allGood = status === "issue" && !q.trim() && nodeFilter === "all";
-    list = <EmptyState icon={allGood ? ArrowLeftRight : Search} title={allGood ? "没有出问题的转发" : "没有找到转发"} action={<Button variant="outline" size="sm" onClick={clearFilters}>看全部转发</Button>} />;
-  } else if (wide) {
-    list = (
-      <Table className="[&_td]:px-3 [&_th]:px-3">
-        <TableHeader>
-          <TableRow className="hover:bg-transparent">
-            <TableHead className="w-10 pr-0"><Checkbox checked={headerChecked} onCheckedChange={toggleAll} aria-label="全选" /></TableHead>
-            <TableHead><SortButton k="tag" sort={sort} onSort={onSort} /></TableHead>
-            <TableHead>
-              <span className="flex items-center gap-2"><SortButton k="node" sort={sort} onSort={onSort} /><SortButton k="port" sort={sort} onSort={onSort} /><ArrowRight className="h-3 w-3" />落地机</span>
-            </TableHead>
-            <TableHead><span className="flex items-center gap-2">状态<SortButton k="latency" sort={sort} onSort={onSort} /></span></TableHead>
-            <TableHead><SortButton k="traffic" sort={sort} onSort={onSort} /></TableHead>
-            <TableHead className="text-right">操作</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {filtered.map((r) => (
-            <TableRow key={r.tag} data-state={selected.has(r.tag) ? "selected" : undefined}>
-              <TableCell className="pr-0"><Checkbox checked={selected.has(r.tag)} onCheckedChange={() => toggleOne(r.tag)} aria-label={`选择 ${r.tag}`} /></TableCell>
-              <TableCell className="min-w-32 max-w-56">{nameBlock(r)}</TableCell>
-              <TableCell className="min-w-80"><RouteLine rule={r} /></TableCell>
-              <TableCell><StatusCell rule={r} isAdmin={isAdmin} onFix={(how) => fix(r, how)} /></TableCell>
-              <TableCell><Traffic rule={r} /></TableCell>
-              <TableCell className="pl-0">{actions(r)}</TableCell>
-            </TableRow>
-          ))}
-        </TableBody>
-      </Table>
-    );
-  } else {
-    list = (
-      <>
-        <div className="flex h-11 items-center justify-between gap-3 border-b px-4">
-          <label className="flex h-full cursor-pointer items-center gap-2.5 text-[13px]"><Checkbox checked={headerChecked} onCheckedChange={toggleAll} />全选</label>
-          <div className="flex items-center gap-1">
-            <Select value={sort.key || "none"} onValueChange={(v) => setSort(v === "none" ? { key: null, dir: "asc" } : { key: v as SortKey, dir: v === "traffic" ? "desc" : "asc" })}>
-              <SelectTrigger aria-label="排序" className="h-8 w-auto gap-1 border-0 bg-transparent px-2 text-[13px] shadow-none"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="none">默认排序</SelectItem>
-                {SORT_KEYS.map((k) => <SelectItem key={k} value={k}>按{SORT_LABEL[k]}</SelectItem>)}
-              </SelectContent>
-            </Select>
-            {sort.key && (
-              <Button size="icon-sm" variant="ghost" onClick={() => setSort((p) => ({ ...p, dir: p.dir === "asc" ? "desc" : "asc" }))}>
-                {sort.dir === "asc" ? <ArrowUp /> : <ArrowDown />}<span className="sr-only">{sort.dir === "asc" ? "现在从小到大，点击反过来" : "现在从大到小，点击反过来"}</span>
-              </Button>
-            )}
-          </div>
-        </div>
-        <ul className="divide-y">
-          {filtered.map((r) => (
-            <li key={r.tag} className={cn("space-y-3 p-4", selected.has(r.tag) && "bg-primary/[0.06]")}>
-              <div className="flex items-start gap-3">
-                <label className="-m-3 cursor-pointer p-3"><Checkbox checked={selected.has(r.tag)} onCheckedChange={() => toggleOne(r.tag)} aria-label={`选择 ${r.tag}`} className="mt-0.5" /></label>
-                <div className="min-w-0 flex-1">{nameBlock(r)}</div>
-                <div className="shrink-0"><StatusCell rule={r} isAdmin={isAdmin} onFix={(how) => fix(r, how)} /></div>
-              </div>
-              <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
-                <div className="min-w-0 basis-64 grow"><RouteLine rule={r} /></div>
-                <Traffic rule={r} />
-              </div>
-              {actions(r, true)}
-            </li>
-          ))}
-        </ul>
-      </>
-    );
-  }
+  const colSpan = isAdmin ? 9 : 8;
 
   return (
-    <div className={cn(selected.size > 0 && "pb-20")}>
+    <div>
       <PageHeader
-        title="转发"
-        description={!data ? undefined : counts.issue > 0
-          ? <>有 {counts.issue} 条出了问题{status !== "issue" && <button type="button" onClick={() => { clearFilters(); setStatus("issue"); }} className="ml-2 text-primary underline-offset-4 hover:underline">去看看</button>}</>
-          : counts.running > 0 ? `${counts.running} 条正在运行，没有问题` : undefined}
+        title="转发规则"
+        description="管理所有 TCP / UDP 转发实例。远端节点上的变更会在其下次轮询（约 5 秒）时生效。"
         actions={<>
           {isAdmin && (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button variant="outline" size="sm">更多<ChevronDown className="opacity-60" /></Button>
+                <Button variant="outline" size="sm">更多操作<ChevronDown className="opacity-60" /></Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-44">
                 <DropdownMenuItem onSelect={() => setBatchOpen(true)}><ListPlus />批量添加</DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => setImportOpen(true)}><FileUp />从文件导入</DropdownMenuItem>
-                <DropdownMenuItem onSelect={exportRules}><FileDown />导出全部转发</DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => setImportOpen(true)}><FileUp />导入 JSON</DropdownMenuItem>
+                <DropdownMenuItem onSelect={exportRules}><FileDown />导出 JSON</DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
           )}
@@ -450,48 +306,146 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
 
       <Card className="overflow-hidden">
         <div className="flex flex-wrap items-center gap-3 border-b p-3">
-          <Tabs value={status} onValueChange={(v) => setStatus(v as StatusFilter)} className="max-sm:w-full">
-            <TabsList className="max-sm:flex">
-              {([["all", "全部"], ["running", "运行中"], ["stopped", "已停止"], ["issue", "有问题"]] as const).map(([k, label]) => (
-                <TabsTrigger key={k} value={k} className="max-sm:flex-1 max-sm:gap-1 max-sm:px-1">
+          <Tabs value={status} onValueChange={(v) => setStatus(v as StatusFilter)}>
+            <TabsList>
+              {([["all", "全部"], ["running", "运行"], ["stopped", "停止"], ["issue", "异常"]] as const).map(([k, label]) => (
+                <TabsTrigger key={k} value={k}>
                   {label}
                   <span className={cn("tabular rounded px-1 text-[11px]", k === "issue" && counts.issue > 0 ? "bg-destructive/10 text-destructive" : "text-muted-foreground")}>{counts[k]}</span>
                 </TabsTrigger>
               ))}
             </TabsList>
           </Tabs>
-          <div className="ml-auto flex flex-1 items-center justify-end gap-2 max-sm:basis-full">
+          <div className="ml-auto flex flex-1 flex-wrap items-center justify-end gap-2">
             <Select value={nodeFilter} onValueChange={setNodeFilter}>
-              <SelectTrigger aria-label="按中转机筛选" className="h-9 w-32 shrink-0 sm:w-40"><SelectValue /></SelectTrigger>
+              <SelectTrigger className="h-9 w-full sm:w-40"><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="all">全部中转机</SelectItem>
-                <SelectItem value="0">面板本机</SelectItem>
+                <SelectItem value="all">全部节点</SelectItem>
+                <SelectItem value="0">本机</SelectItem>
                 {nodes.map((n) => <SelectItem key={n.id} value={String(n.id)}>{n.name}</SelectItem>)}
               </SelectContent>
             </Select>
-            <div className="relative min-w-0 flex-1 sm:max-w-64">
+            <div className="relative w-full sm:w-64">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-              <Input ref={searchRef} aria-label="搜索转发" title="按 / 直接搜索" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape") { setQ(""); e.currentTarget.blur(); } }} placeholder="搜名称、地址、端口" className="pl-9 pr-8" />
-              {q && <button type="button" aria-label="清空搜索" onClick={() => setQ("")} className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground"><X className="h-3.5 w-3.5" /></button>}
+              <Input ref={searchRef} value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape") { setQ(""); e.currentTarget.blur(); } }} placeholder="搜索标签、备注、地址、端口（按 / 聚焦）" className="pl-9 pr-8" />
+              {q && <button onClick={() => setQ("")} className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground"><X className="h-3.5 w-3.5" /></button>}
             </div>
           </div>
         </div>
-        {list}
-        {data && filtered.length > 0 && filtered.length < rules.length && (
+
+        <Table>
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead className="w-10 pr-0"><Checkbox checked={headerChecked} onCheckedChange={toggleAll} aria-label="全选" /></TableHead>
+              <SortHead label="规则" k="tag" sort={sort} onSort={onSort} />
+              <SortHead label="节点" k="node" sort={sort} onSort={onSort} />
+              <SortHead label="链路" k="port" sort={sort} onSort={onSort} />
+              <TableHead>状态</TableHead>
+              <SortHead label="延迟" k="latency" sort={sort} onSort={onSort} />
+              <SortHead label="流量" k="traffic" sort={sort} onSort={onSort} />
+              {isAdmin && <TableHead>归属</TableHead>}
+              <TableHead className="w-20 text-right">操作</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {!data && Array.from({ length: 4 }).map((_, i) => (
+              <TableRow key={i}><TableCell colSpan={colSpan}><Skeleton className="h-9" /></TableCell></TableRow>
+            ))}
+            {data && filtered.length === 0 && (
+              <TableRow className="hover:bg-transparent">
+                <TableCell colSpan={colSpan}>
+                  {rules.length === 0 ? (
+                    <EmptyState icon={ArrowLeftRight} title="还没有转发规则" description="创建第一条转发，把中转节点的端口映射到落地机。" action={<Button size="sm" onClick={() => openSheet("create")}><Plus />新建转发</Button>} />
+                  ) : (
+                    <EmptyState icon={Search} title="没有匹配的转发" description="换个关键词或筛选条件试试" action={<Button variant="outline" size="sm" onClick={() => { setQ(""); setStatus("all"); setNodeFilter("all"); }}>清除筛选</Button>} />
+                  )}
+                </TableCell>
+              </TableRow>
+            )}
+            {filtered.map((r) => {
+              const st = ruleState(r);
+              const pv = probeView(r);
+              const halted = isHalted(r);
+              const sel = selected.has(r.tag);
+              return (
+                <TableRow key={r.tag} data-state={sel ? "selected" : undefined}>
+                  <TableCell className="pr-0"><Checkbox checked={sel} onCheckedChange={() => toggleOne(r.tag)} aria-label={`选择 ${r.tag}`} /></TableCell>
+                  <TableCell>
+                    <button className="text-left" onClick={() => openSheet("edit", r)}>
+                      <div className="flex items-center gap-1.5 font-medium hover:text-primary">
+                        {r.tag}
+                        {groupSize(r) > 1 && (
+                          <Tooltip content={`规则组 ${r.group}：同一份配置跑在 ${groupSize(r)} 台节点上，编辑会同步全组`}>
+                            <Badge variant="secondary" className="px-1 py-0 text-[10px] font-normal">组 ×{groupSize(r)}</Badge>
+                          </Tooltip>
+                        )}
+                      </div>
+                      {r.remark && <div className="max-w-44 truncate text-xs text-muted-foreground">{r.remark}</div>}
+                    </button>
+                  </TableCell>
+                  <TableCell><NodeCell rule={r} node={nodeMap.get(r.node_id)} /></TableCell>
+                  <TableCell><RouteCell rule={r} node={nodeMap.get(r.node_id)} /></TableCell>
+                  <TableCell>
+                    <Tooltip content={r.status.started_at ? `启动于 ${escTime(r.status.started_at)}${r.status.restarts && r.status.restarts !== "0" ? ` · 重启 ${r.status.restarts} 次` : ""}` : undefined}>
+                      <span><StatusLabel tone={st.tone} live={st.live}>{st.label}</StatusLabel></span>
+                    </Tooltip>
+                  </TableCell>
+                  <TableCell>
+                    {pv ? (
+                      <Tooltip content={`${r.probe?.err ? r.probe.err + " · " : ""}探测于 ${escTime(r.probe?.at)}`}>
+                        <span className={cn("tabular inline-flex items-center gap-1.5 whitespace-nowrap font-mono text-xs", toneText[pv.tone])}>{pv.label}</span>
+                      </Tooltip>
+                    ) : <span className="text-xs text-muted-foreground">—</span>}
+                  </TableCell>
+                  <TableCell><TrafficCell rule={r} /></TableCell>
+                  {isAdmin && (
+                    <TableCell className="whitespace-nowrap text-[13px] text-muted-foreground">
+                      {r.owner}{r.my_rule && <Badge variant="secondary" className="ml-1.5 px-1 py-0 text-[10px]">我</Badge>}
+                    </TableCell>
+                  )}
+                  <TableCell>
+                    <div className="flex items-center justify-end gap-1">
+                      <Tooltip content={halted ? "启动" : "停止"}>
+                        <Button size="icon-sm" variant="ghost" onClick={() => toggleRule(r)} className={halted ? "text-success hover:text-success" : "text-muted-foreground hover:text-warning"}>
+                          {halted ? <Play /> : <Pause />}<span className="sr-only">{halted ? "启动" : "停止"}</span>
+                        </Button>
+                      </Tooltip>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <Button size="icon-sm" variant="ghost" className="text-muted-foreground"><MoreHorizontal /><span className="sr-only">更多</span></Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end" className="w-40">
+                          <DropdownMenuItem onSelect={() => openSheet("edit", r)}><Pencil />编辑</DropdownMenuItem>
+                          <DropdownMenuItem onSelect={() => copyEntry(r, nodeMap.get(r.node_id))}><Link2 />复制入口地址</DropdownMenuItem>
+                          <DropdownMenuItem onSelect={() => openSheet("duplicate", r)}><Copy />复制为新规则</DropdownMenuItem>
+                          {r.node_id === 0 && <DropdownMenuItem onSelect={() => setLogsRule(r)}><ScrollText />查看日志</DropdownMenuItem>}
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem destructive onSelect={() => del(r)}><Trash2 />{groupSize(r) > 1 ? "删除这台" : "删除"}</DropdownMenuItem>
+                          {groupSize(r) > 1 && <DropdownMenuItem destructive onSelect={() => delGroup(r)}><Trash2 />删除整组</DropdownMenuItem>}
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+          </TableBody>
+        </Table>
+        {data && filtered.length > 0 && (
           <div className="border-t px-4 py-2.5 text-xs text-muted-foreground">
-            找到 {filtered.length} 条，共 {rules.length} 条<button type="button" onClick={clearFilters} className="ml-2 text-primary underline-offset-4 hover:underline">看全部</button>
+            显示 {filtered.length} / {rules.length} 条
           </div>
         )}
       </Card>
 
       {selected.size > 0 && (
-        <div className="pointer-events-none fixed inset-x-0 bottom-[calc(var(--bottom-nav,0px)+1.5rem)] z-40 flex justify-center px-4 lg:pl-56">
-          <div className="pointer-events-auto flex items-center gap-0.5 rounded-xl border bg-popover p-1.5 pl-3 max-sm:[&_button]:px-2 sm:gap-1 sm:pl-4 shadow-2xl animate-in fade-in-0 slide-in-from-bottom-4">
-            <span className="mr-1 whitespace-nowrap text-[13px] sm:mr-2">选了 <b className="tabular">{selected.size}</b> 条</span>
+        <div className="pointer-events-none fixed inset-x-0 bottom-6 z-40 flex justify-center px-4 lg:pl-60">
+          <div className="pointer-events-auto flex items-center gap-1 rounded-xl border bg-popover p-1.5 pl-4 shadow-2xl animate-in fade-in-0 slide-in-from-bottom-4">
+            <span className="mr-2 text-[13px]"><b className="tabular">{selected.size}</b> 条已选</span>
             <Button size="sm" variant="ghost" disabled={busy} onClick={() => runBatch("start")}><Play className="text-success" />启动</Button>
             <Button size="sm" variant="ghost" disabled={busy} onClick={() => runBatch("stop")}><Pause />停止</Button>
             <Button size="sm" variant="ghost" disabled={busy} className="text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={() => runBatch("delete")}><Trash2 />删除</Button>
-            <div className="mx-1 h-5 w-px bg-border max-sm:hidden" />
+            <div className="mx-1 h-5 w-px bg-border" />
             <Tooltip content="取消选择">
               <Button size="icon-sm" variant="ghost" onClick={() => setSelected(new Set())}><X /><span className="sr-only">取消选择</span></Button>
             </Tooltip>
@@ -499,11 +453,11 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
         </div>
       )}
 
-      <RuleSheet open={sheet.open} mode={sheet.mode} rule={sheet.rule} nodes={nodes} rules={rules} nodeId={nodeFilter === "all" ? undefined : nodeFilter} onClose={() => setSheet((s) => ({ ...s, open: false }))} onSaved={reload} />
+      <RuleSheet open={sheet.open} mode={sheet.mode} rule={sheet.rule} nodes={nodes} rules={rules} onClose={() => setSheet((s) => ({ ...s, open: false }))} onSaved={reload} />
       {logsRule && <LogsDialog rule={logsRule} onClose={() => setLogsRule(null)} />}
       {isAdmin && <>
         <BatchDialog open={batchOpen} onOpenChange={setBatchOpen} rules={rules} nodes={nodes} onDone={reload} />
-        <ImportDialog open={importOpen} onOpenChange={setImportOpen} rules={rules} nodes={nodes} onDone={reload} />
+        <ImportDialog open={importOpen} onOpenChange={setImportOpen} onDone={reload} />
       </>}
     </div>
   );

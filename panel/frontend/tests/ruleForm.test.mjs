@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { loadTS } from "./load-ts.mjs";
 
-const { splitHostPort, autoTag, pickFreePort, rateToKBps, rateFromKBps, rateError, sortRules, entryAddress, listenersConflict,
-  fromRule, toBody, parseTarget, withProto, withTunnel, describeExtras, emptyRuleForm, emptyRuleOrigin } = await loadTS("../src/lib/ruleForm.ts");
+const { splitHostPort, autoTag, pickFreePort, rateToKBps, rateFromKBps, rateError, sortRules, entryAddress, listenersConflict, applyPastedPort } = await loadTS("../src/lib/ruleForm.ts");
 
 test("pasted host:port is split, bare hosts are left alone", () => {
   assert.deepEqual(splitHostPort("1.2.3.4:443"), { host: "1.2.3.4", port: "443" });
@@ -76,7 +75,7 @@ test("tiny positive rate limits are rejected instead of becoming unlimited", () 
   assert.equal(rateError("0.008", "mbps"), null); // rounds to 1 KB/s
   assert.equal(rateError("0", "mbps"), null);
   assert.equal(rateError("", "mbps"), null);
-  assert.equal(rateError("abc", "mbps"), "限速要填数字，不限速就留空");
+  assert.equal(rateError("abc", "mbps"), "请输入非负数字");
 });
 
 test("listener conflicts match the server's rules", () => {
@@ -96,132 +95,30 @@ test("listener conflicts match the server's rules", () => {
   assert.equal(listenersConflict(base, { ...base, listen_ip: "2001:db8::1" }), false);
 });
 
+test("a pasted host:port updates the port of the active protocol", () => {
+  const tcp = { enable_tcp: true, enable_udp: false, remote_tcp_port: "443", remote_udp_port: "" };
+  assert.deepEqual(applyPastedPort(tcp, "8443"), { next: { ...tcp, remote_tcp_port: "8443" }, keptUdp: false });
+  const udp = { enable_tcp: false, enable_udp: true, remote_tcp_port: "", remote_udp_port: "53" };
+  assert.equal(applyPastedPort(udp, "5353").next.remote_udp_port, "5353");
+  const both = { enable_tcp: true, enable_udp: true, remote_tcp_port: "443", remote_udp_port: "" };
+  assert.deepEqual(applyPastedPort(both, "8443"), { next: { ...both, remote_tcp_port: "8443" }, keptUdp: false });
+  const follows = { enable_tcp: true, enable_udp: true, remote_tcp_port: "443", remote_udp_port: "443" };
+  assert.deepEqual(applyPastedPort(follows, "8443"), { next: { ...follows, remote_tcp_port: "8443", remote_udp_port: "8443" }, keptUdp: false });
+  const zeros = { enable_tcp: true, enable_udp: true, remote_tcp_port: "443", remote_udp_port: "00443" };
+  assert.deepEqual(applyPastedPort(zeros, "8443").next.remote_udp_port, "8443");
+  // UDP switched off keeps its own port so re-enabling it doesn't silently change it
+  const udpOff = { enable_tcp: true, enable_udp: false, remote_tcp_port: "443", remote_udp_port: "5353" };
+  assert.deepEqual(applyPastedPort(udpOff, "8443"), { next: { ...udpOff, remote_tcp_port: "8443" }, keptUdp: false });
+  const override = { enable_tcp: true, enable_udp: true, remote_tcp_port: "443", remote_udp_port: "4443" };
+  const r = applyPastedPort(override, "8443");
+  assert.equal(r.next.remote_tcp_port, "8443");
+  assert.equal(r.next.remote_udp_port, "4443");
+  assert.equal(r.keptUdp, true);
+});
+
 test("local rules prefer a concrete listen IP over the panel hostname", () => {
   assert.equal(entryAddress("203.0.113.10", 23456, undefined, "panel.example.com"), "203.0.113.10:23456");
   assert.equal(entryAddress("0.0.0.0", 23456, undefined, "panel.example.com"), "panel.example.com:23456");
   assert.equal(entryAddress("0.0.0.0", 23456, "hk1.example.com", "panel.example.com"), "hk1.example.com:23456");
   assert.equal(entryAddress("0.0.0.0", 23456, undefined), null);
-});
-
-// ---------- 表单与提交内容 ----------
-
-// 改版前 RuleSheet 打开旧规则后直接保存会提交的内容，作为对照
-function legacyBody(r, rules) {
-  const members = r.group ? rules.filter((x) => x.group === r.group) : [r];
-  const ids = [...new Set([String(r.node_id), ...members.map((x) => String(x.node_id)).filter((x) => x !== String(r.node_id))])];
-  const rate = rateFromKBps(r.rate_limit_kbps);
-  const tcp = r.enable_tcp && r.remote_tcp_port ? String(r.remote_tcp_port) : "";
-  const udp = r.enable_udp && r.remote_udp_port ? String(r.remote_udp_port) : "";
-  return {
-    tag: r.tag, remark: r.remark.trim(), listen_ip: r.listen_ip.trim(), listen_port: r.listen_port, remote_host: r.remote_host.trim(),
-    remote_tcp_port: r.enable_tcp ? Number(tcp) : 0, remote_udp_port: r.enable_udp ? Number(udp || tcp) : 0,
-    enable_tcp: r.enable_tcp, enable_udp: r.enable_udp, node_id: Number(ids[0]) || 0, node_ids: ids.map((x) => Number(x) || 0),
-    rate_limit_kbps: rateToKBps(rate.value, rate.unit) || 0, traffic_quota_bytes: r.traffic_quota_bytes,
-    proxy_protocol: r.enable_tcp ? r.proxy_protocol || 0 : 0, tunnel_exit_id: r.tunnel_exit_id || 0,
-    advanced: { ...(r.advanced || {}) },
-  };
-}
-const base = {
-  tag: "a", remark: "", listen_ip: "0.0.0.0", listen_port: 20001, remote_host: "203.0.113.10", remote_tcp_port: 443, remote_udp_port: 443,
-  enable_tcp: true, enable_udp: true, advanced: {}, node_id: 1, rate_limit_kbps: 0, traffic_quota_bytes: 0, proxy_protocol: 0, tunnel_exit_id: 0,
-};
-const GB = 1073741824;
-const cases = {
-  plain: {},
-  "proxy v1": { proxy_protocol: 1 },
-  "proxy v2": { proxy_protocol: 2 },
-  "separate udp port": { remote_udp_port: 9443 },
-  "udp only": { enable_tcp: false, remote_tcp_port: 0, remote_udp_port: 53 },
-  "tcp only": { enable_udp: false, remote_udp_port: 0 },
-  "tcp only with a leftover udp port": { enable_udp: false, remote_udp_port: 9443 },
-  "udp port missing in old data": { remote_udp_port: 0 },
-  "listen ip": { listen_ip: "10.0.0.5" },
-  "listen ipv6": { listen_ip: "::" },
-  advanced: { advanced: { POOL_SIZE: 32, LOG_ENABLE: 0 } },
-  "unknown advanced key": { advanced: { FUTURE_KEY: 7 } },
-  "333 KB/s": { rate_limit_kbps: 333 },
-  "100 Mbps": { rate_limit_kbps: 12800 },
-  "odd quota bytes": { traffic_quota_bytes: 500 * GB + 12345 },
-  "quota too small to show": { traffic_quota_bytes: 1000 },
-  tunnel: { enable_udp: false, remote_udp_port: 0, tunnel_exit_id: 3 },
-  "panel host": { node_id: 0 },
-  "ipv6 target": { remote_host: "2001:db8::1" },
-  "bracketed ipv6 target": { remote_host: "[2001:db8::1]" },
-  "missing optional fields": { proxy_protocol: undefined, tunnel_exit_id: undefined, advanced: undefined },
-  "everything": { remark: "x", listen_ip: "10.0.0.5", proxy_protocol: 1, remote_udp_port: 9443, rate_limit_kbps: 333, traffic_quota_bytes: 5 * GB + 1, advanced: { POOL_SIZE: 0 } },
-};
-for (const [name, x] of Object.entries(cases)) {
-  test(`opening and saving an existing rule changes nothing: ${name}`, () => {
-    const r = { ...base, ...x };
-    const { form, origin } = fromRule(r, [r]);
-    assert.deepEqual(toBody(form, origin, form.tag), legacyBody(r, [r]));
-  });
-}
-
-test("a rule group keeps every machine, starting with the opened one", () => {
-  const rules = [1, 2, 3].map((n) => ({ ...base, tag: `g-n${n}`, node_id: n, group: "g" }));
-  const { form, origin } = fromRule(rules[1], [...rules, { ...base, tag: "other", node_id: 4 }]);
-  const body = toBody(form, origin, form.tag);
-  assert.deepEqual(body, legacyBody(rules[1], rules));
-  assert.deepEqual(body.node_ids, [2, 1, 3]);
-  assert.equal(body.node_id, 2);
-});
-
-test("duplicating keeps the settings but clears name and entry port", () => {
-  const r = { ...base, ...cases.everything };
-  const { form, origin } = fromRule(r, [r], true);
-  assert.equal(form.tag, "");
-  assert.equal(form.listen_port, "");
-  assert.deepEqual(toBody({ ...form, listen_port: "30000" }, origin, "copy"), { ...legacyBody(r, [r]), tag: "copy", listen_port: 30000 });
-});
-
-test("editing one field only changes that field", () => {
-  const r = { ...base, ...cases.everything };
-  const { form, origin } = fromRule(r, [r]);
-  const old = legacyBody(r, [r]);
-  assert.deepEqual(toBody({ ...form, target: "example.com:8443" }, origin, "a"), { ...old, remote_host: "example.com", remote_tcp_port: 8443 });
-  assert.deepEqual(toBody({ ...form, quota_gb: "" }, origin, "a"), { ...old, traffic_quota_bytes: 0 });
-  assert.deepEqual(toBody({ ...form, udp_port: "" }, origin, "a"), { ...old, remote_udp_port: 443 });
-});
-
-test("a new rule needs only a machine and a target", () => {
-  const body = toBody({ ...emptyRuleForm, node_ids: ["1"], listen_port: "20005", target: "1.2.3.4:443" }, emptyRuleOrigin, "x");
-  assert.deepEqual(body, { ...legacyBody({ ...base, tag: "x", listen_port: 20005, remote_host: "1.2.3.4" }, []) });
-});
-
-test("target accepts common forms and never guesses a port", () => {
-  for (const [s, host, port] of [
-    ["1.2.3.4:443", "1.2.3.4", "443"], [" us.example.com:8443 ", "us.example.com", "8443"], ["[2001:db8::1]:53", "2001:db8::1", "53"],
-    ["https://us.example.com:443/path?q=1", "us.example.com", "443"], ["vless://id@us.example.com:443?type=tcp#a", "us.example.com", "443"],
-    ["1.2.3.4：443", "1.2.3.4", "443"],
-  ]) assert.deepEqual(parseTarget(s), { host, port }, s);
-  for (const s of ["1.2.3.4", "1.2.3.4:", "https://us.example.com/", "[2001:db8::1]"]) assert.match(parseTarget(s).error, /还差端口/, s);
-  for (const s of ["1.2.3.4:0", "1.2.3.4:70000", "1.2.3.4:abc", "[2001:db8::1]:99999"]) assert.match(parseTarget(s).error, /端口不对/, s);
-  assert.match(parseTarget("2001:db8::1").error, /方括号/);
-  assert.match(parseTarget("").error, /填落地机/);
-  assert.match(parseTarget("a b:80").error, /空格/);
-  assert.match(parseTarget("香港:80").error, /地址不对/);
-});
-
-test("switching protocol carries the matching port and switching back restores it", () => {
-  const f = { ...emptyRuleForm, target: "1.2.3.4:443", udp_port: "9443" };
-  const udp = withProto(f, "udp");
-  assert.equal(udp.target, "1.2.3.4:9443");
-  assert.deepEqual(withProto(udp, "both"), f);
-  assert.deepEqual(withProto(withProto(f, "tcp"), "both"), f);
-});
-
-test("tunnel forces TCP and turning it off restores UDP", () => {
-  const f = { ...emptyRuleForm, target: "1.2.3.4:443", udp_port: "9443" };
-  const on = withTunnel(withTunnel(f, ""), "3");
-  assert.equal(on.proto, "tcp");
-  assert.equal(on.tunnel_exit_id, "3");
-  assert.deepEqual(withTunnel(on, "0"), f);
-});
-
-test("extras are described in one line", () => {
-  assert.equal(describeExtras(emptyRuleForm), "");
-  assert.equal(describeExtras({ ...emptyRuleForm, tag: "a" }), "名称 a");
-  assert.equal(describeExtras({ ...emptyRuleForm, tag: "a" }, true), "");
-  assert.equal(describeExtras({ ...emptyRuleForm, rate_limit: "100", tunnel_exit_id: "3", proto: "tcp" }), "限速 100 Mbps，已开隧道加密");
 });

@@ -1,9 +1,9 @@
 import { FormEvent, useState } from "react";
-import { Eye, EyeOff, Loader2, Moon, Sun } from "lucide-react";
-import { api, type User } from "@/api";
+import { toast } from "sonner";
+import { Eye, EyeOff, Loader2, Moon, Sun, Zap, ShieldCheck, Activity } from "lucide-react";
+import { api, errMsg, type User } from "@/api";
 import type { ThemeApi } from "@/lib/theme";
 import { BrandMark } from "@/components/brand";
-import { humanError } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -53,8 +53,8 @@ export function Login({ onLogin, theme }: { onLogin: (u: User, version: string) 
       const me = await api<{ user: User; version: string }>("/api/me");
       onLogin(d.user, me.version);
     } catch (err) {
-      const m = humanError(err);
-      setError(m === "用户名或密码错误" ? "用户名或密码不对，请再检查一下" : m);
+      setError(errMsg(err));
+      toast.error(errMsg(err));
     } finally {
       setLoading(false);
     }
@@ -71,7 +71,14 @@ export function Login({ onLogin, theme }: { onLogin: (u: User, version: string) 
           <span className="text-[15px] font-semibold tracking-tight">Relay Panel</span>
         </div>
         <div className="relative flex flex-1 items-center justify-center px-10"><RelayArt /></div>
-        <h2 className="relative max-w-md p-10 text-3xl font-semibold leading-tight tracking-tight">一个地方管好所有转发</h2>
+        <div className="relative space-y-6 p-10">
+          <h2 className="max-w-md text-3xl font-semibold leading-tight tracking-tight">一处管理所有中转节点的 TCP / UDP 转发</h2>
+          <div className="grid max-w-lg grid-cols-3 gap-4 text-[13px] text-white/75">
+            <div className="flex items-start gap-2"><Zap className="mt-0.5 h-4 w-4 shrink-0 text-white" />预连接池，首包更快</div>
+            <div className="flex items-start gap-2"><Activity className="mt-0.5 h-4 w-4 shrink-0 text-white" />流量统计与配额</div>
+            <div className="flex items-start gap-2"><ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-white" />节点出站轮询，免开端口</div>
+          </div>
+        </div>
       </div>
 
       <div className="relative flex flex-col">
@@ -81,33 +88,36 @@ export function Login({ onLogin, theme }: { onLogin: (u: User, version: string) 
             <span className="text-[15px] font-semibold tracking-tight">Relay Panel</span>
           </div>
           <Button variant="ghost" size="icon-sm" onClick={() => theme.setTheme(theme.resolved === "dark" ? "light" : "dark")}>
-            {theme.resolved === "dark" ? <Sun /> : <Moon />}<span className="sr-only">切换深色或浅色</span>
+            {theme.resolved === "dark" ? <Sun /> : <Moon />}<span className="sr-only">切换主题</span>
           </Button>
         </div>
         <div className="flex flex-1 items-center justify-center px-6 pb-16">
           <form onSubmit={submit} className="w-full max-w-sm space-y-6">
-            <h1 className="text-2xl font-semibold tracking-tight">登录</h1>
+            <div className="space-y-2">
+              <h1 className="text-2xl font-semibold tracking-tight">欢迎回来</h1>
+              <p className="text-[13px] text-muted-foreground">登录以管理你的转发规则与节点</p>
+            </div>
             <div className="space-y-4">
               <div className="space-y-2">
                 <Label htmlFor="username">用户名</Label>
-                <Input id="username" autoFocus autoComplete="username" className="h-11 text-base sm:text-sm" value={username} onChange={(e) => setUsername(e.target.value)} required />
+                <Input id="username" autoFocus autoComplete="username" className="h-10" value={username} onChange={(e) => setUsername(e.target.value)} required />
               </div>
               <div className="space-y-2">
                 <Label htmlFor="password">密码</Label>
                 <div className="relative">
-                  <Input id="password" type={show ? "text" : "password"} autoComplete="current-password" className="h-11 pr-11 text-base sm:text-sm" value={password} onChange={(e) => setPassword(e.target.value)} required aria-invalid={!!error} />
-                  <button type="button" tabIndex={-1} onClick={() => setShow(!show)} className="absolute inset-y-0 right-0 grid w-11 place-items-center text-muted-foreground hover:text-foreground">
+                  <Input id="password" type={show ? "text" : "password"} autoComplete="current-password" className="h-10 pr-10" value={password} onChange={(e) => setPassword(e.target.value)} required aria-invalid={!!error} />
+                  <button type="button" tabIndex={-1} onClick={() => setShow(!show)} className="absolute inset-y-0 right-0 grid w-10 place-items-center text-muted-foreground hover:text-foreground">
                     {show ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                     <span className="sr-only">{show ? "隐藏密码" : "显示密码"}</span>
                   </button>
                 </div>
               </div>
-              {error && <p role="alert" className="text-[13px] text-destructive">{error}</p>}
+              {error && <p className="text-[13px] text-destructive">{error}</p>}
             </div>
             <Button type="submit" size="lg" className="w-full" disabled={loading}>
               {loading && <Loader2 className="animate-spin" />}{loading ? "登录中…" : "登录"}
             </Button>
-            <p className="text-center text-xs text-muted-foreground">第一次登录的密码在安装完成时显示过，也存在服务器的 initial-admin-password 文件里</p>
+            <p className="text-center text-xs text-muted-foreground">首次安装的初始密码见服务端日志或 initial-admin-password 文件</p>
           </form>
         </div>
       </div>
