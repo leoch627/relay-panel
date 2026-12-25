@@ -17,7 +17,7 @@ import (
 
 // panelSemver 是版本号的唯一来源：发布标签必须是 "v"+panelSemver（CI 会校验），
 // 在线升级据此比较新旧。
-const panelSemver = "1.3.10"
+const panelSemver = "1.3.11"
 
 const panelVersion = "relay-panel v" + panelSemver + " (tcp_pool v1.8)"
 

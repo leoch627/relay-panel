@@ -30,8 +30,7 @@ export function parsePool(raw?: string): { version: string; features: string[] }
 }
 
 export const COLUMNS = [
-  ["name", "节点"], ["id", "ID"], ["address", "入口地址"], ["rules", "规则"], ["tunnel", "隧道出口"], ["panel", "panel"],
-  ["pool", "tcp_pool"], ["load", "CPU / 负载"], ["mem", "内存"], ["os", "OS / 内核"], ["seen", "心跳"],
+  ["name", "节点"], ["address", "入口地址"], ["rules", "规则"], ["load", "负载"], ["mem", "内存"], ["panel", "版本"], ["seen", "心跳"],
 ] as const;
 export type SortKey = (typeof COLUMNS)[number][0];
 
@@ -44,15 +43,11 @@ export function sortValue(n: NodeInfo, k: SortKey): string | number {
   const m = n.report?.machine || {};
   switch (k) {
     case "name": return n.name;
-    case "id": return n.id;
     case "address": return n.address || "";
     case "rules": return n.rule_count;
-    case "tunnel": return n.tunnel_port || 0;
     case "panel": return n.report?.panel || "";
-    case "pool": return parsePool(n.report?.tcp_pool).version;
     case "load": return parseFloat(m.load_avg || "") || 0;
     case "mem": return m.mem_total ? memUsed(n) / m.mem_total : 0;
-    case "os": return `${m.os || ""} ${m.kernel || ""}`;
     case "seen": return +new Date(n.last_seen || 0) || 0;
   }
 }

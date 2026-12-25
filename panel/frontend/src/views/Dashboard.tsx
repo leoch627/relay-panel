@@ -122,16 +122,8 @@ export function Dashboard({ isAdmin, onNavigate }: { isAdmin: boolean; onNavigat
         <Metric label="24h ↓">{traffic ? fmtBytes(traffic.totals.down) : "-"}</Metric>
         <Metric label="24h ↑">{traffic ? fmtBytes(traffic.totals.up) : "-"}</Metric>
         <Metric label="累计" sub={d.users_total ? `${d.users_total} 用户` : undefined}>{fmtBytes(d.traffic_total)}</Metric>
-        {m && <Metric label={`主控 load${m.cpu_cores ? ` / ${m.cpu_cores}C` : ""}`} tone={m.cpu_cores && Number(load[0]) > m.cpu_cores ? "text-warning" : undefined} sub={load.slice(1, 3).join(" ")}>{load[0] || "-"}</Metric>}
-        {m && <Metric label="主控内存" tone={memPct >= 90 ? "text-destructive" : memPct >= 80 ? "text-warning" : undefined} sub={`${fmtBytes(memUsed)}/${fmtBytes(m.mem_total)}`}>{memPct.toFixed(0)}%</Metric>}
-        {d.tuning && <Metric label="CC / qdisc" tone={d.tuning.bbr_supported && !d.tuning.bbr_active ? "text-warning" : undefined} sub={d.tuning.qdisc}>{d.tuning.congestion_control || "-"}</Metric>}
+        {m && <Metric label="主控内存 / 负载" tone={memPct >= 90 ? "text-destructive" : memPct >= 80 ? "text-warning" : undefined} sub={load[0]}>{memPct.toFixed(0)}%</Metric>}
       </div>
-      {m && (
-        <div className="flex flex-wrap gap-x-4 px-1 font-mono text-[11px] text-muted-foreground">
-          {[m.hostname, m.os, m.kernel, d.version].filter(Boolean).map((v, i) => <span key={i}>{v}</span>)}
-        </div>
-      )}
-
       <div className="grid gap-2 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]">
         <Card className="min-w-0">
           <PanelHead title="流量" count="24h / 1h">
@@ -172,7 +164,7 @@ export function Dashboard({ isAdmin, onNavigate }: { isAdmin: boolean; onNavigat
               <Table>
                 <TableHeader><TableRow className="hover:bg-transparent">
                   <TableHead>节点</TableHead><TableHead className="text-right">规则</TableHead><TableHead className="text-right">conns</TableHead>
-                  <TableHead className="text-right">load</TableHead><TableHead className="text-right">内存</TableHead><TableHead>版本</TableHead><TableHead className="text-right">心跳</TableHead>
+                  <TableHead className="text-right">load</TableHead><TableHead className="text-right">内存</TableHead><TableHead className="text-right">心跳</TableHead>
                 </TableRow></TableHeader>
                 <TableBody>
                   {nodes.map((n) => {
@@ -187,7 +179,6 @@ export function Dashboard({ isAdmin, onNavigate }: { isAdmin: boolean; onNavigat
                         <TableCell className={cn(num, stale)}>{counts ? fmtNumber(counts.byNode.get(n.id)) : "-"}</TableCell>
                         <TableCell className={cn(num, stale, n.online && nm?.cpu_cores && Number(l1) > nm.cpu_cores && "text-warning")} title={[l1, ...rest].join(" ")}>{l1 || "-"}{nm?.cpu_cores ? <span className="text-muted-foreground">/{nm.cpu_cores}C</span> : null}</TableCell>
                         <TableCell className={cn(num, stale, n.online && pct !== null && (pct >= 90 ? "text-destructive" : pct >= 80 && "text-warning"))}>{pct === null ? "-" : `${pct.toFixed(0)}%`}</TableCell>
-                        <TableCell className="max-w-28 truncate font-mono text-xs text-muted-foreground" title={n.report?.panel}>{n.report?.panel?.split(" (")[0] || "-"}</TableCell>
                         <TableCell className={cn(num, n.online ? "text-muted-foreground" : "text-destructive")} title={escTime(n.last_seen)}>{fmtRelative(n.last_seen)}</TableCell>
                       </TableRow>
                     );
