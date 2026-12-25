@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
+import { Fold } from "@/components/common";
 import { NodeMultiSelect } from "@/components/node-select";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
@@ -112,6 +113,7 @@ function RuleFormView({ mode, rule, nodes, rules, onClose, onSaved }: Props) {
   const [targetBlurred, setTargetBlurred] = useState(false);
   const [submitted, setSubmitted] = useState(false);
   const [saving, setSaving] = useState<"" | "close" | "continue">("");
+  const [advOpen, setAdvOpen] = useState(false);
   const [serverErr, setServerErr] = useState("");
   const formRef = useRef<HTMLFormElement>(null);
 
@@ -224,6 +226,7 @@ function RuleFormView({ mode, rule, nodes, rules, onClose, onSaved }: Props) {
     setSubmitted(true);
     setServerErr("");
     if (invalid) {
+      if (errors.listen_ip || errors.udp_port || Object.keys(advErrors).length) setAdvOpen(true);
       setTimeout(() => {
         const el = formRef.current?.querySelector<HTMLElement>("[role=alert], [data-invalid]");
         el?.scrollIntoView({ block: "nearest" });
@@ -265,6 +268,11 @@ function RuleFormView({ mode, rule, nodes, rules, onClose, onSaved }: Props) {
     ...Object.keys(init.form.advanced).filter((k) => !ADV.some((a) => a[0] === k)).map((k): [string, string, string, string] => [k, "未知参数", "", ""]),
   ];
   const advCount = Object.values(f.advanced).filter((v) => v !== "").length;
+  const listenIP = f.listen_ip.trim();
+  const advNote = [
+    listenIP && listenIP !== "0.0.0.0" && `监听 ${listenIP}`, f.proto === "both" && f.udp_port && `UDP ${f.udp_port}`,
+    ...Object.entries(f.advanced).filter(([, v]) => v !== "").map(([k, v]) => `${k}=${v}`),
+  ].filter(Boolean).join("  ");
   const groupSize = rule?.group ? rules.filter((r) => r.group === rule.group).length : 0;
 
   return (
@@ -291,11 +299,11 @@ function RuleFormView({ mode, rule, nodes, rules, onClose, onSaved }: Props) {
             <Input id="r-remark" className={cn(inputCls, "font-sans")} value={f.remark} autoComplete="off" onChange={(e) => set("remark", e.target.value)} />
           </Field>
 
-          <Field label="监听 IP" htmlFor="r-lip" className="col-span-6 sm:col-span-4" error={err("listen_ip")}>
-            <Input id="r-lip" className={inputCls} value={f.listen_ip} placeholder="0.0.0.0" autoComplete="off" spellCheck={false}
-              aria-invalid={!!err("listen_ip")} onChange={(e) => set("listen_ip", e.target.value)} />
+          <Field label="目标" htmlFor="r-target" className="col-span-12 sm:col-span-8" error={err("target")}>
+            <Input id="r-target" className={inputCls} value={f.target} placeholder="host:port" autoComplete="off" autoCapitalize="none" spellCheck={false}
+              aria-invalid={!!err("target")} onChange={(e) => set("target", e.target.value)} onBlur={onTargetBlur} />
           </Field>
-          <Field label="监听端口" htmlFor="r-lport" className="col-span-6 sm:col-span-4" error={err("listen_port")}>
+          <Field label="监听端口" htmlFor="r-lport" className="col-span-12 sm:col-span-4" error={err("listen_port")}>
             <div className="flex gap-1">
               <Input id="r-lport" className={inputCls} inputMode="numeric" autoComplete="off" value={f.listen_port} aria-invalid={!!err("listen_port")}
                 onChange={(e) => { setPortTouched(true); set("listen_port", e.target.value.trim()); }} />
@@ -303,6 +311,8 @@ function RuleFormView({ mode, rule, nodes, rules, onClose, onSaved }: Props) {
                 onClick={() => { const p = freePort(); if (p) { setPortTouched(false); set("listen_port", p); } }}><Dices /></Button>
             </div>
           </Field>
+
+
           <Field label="协议" className="sm:col-span-4">
             <Segments multi label="协议" items={(["tcp", "udp"] as const).map((k) => {
               const on = k === "tcp" ? hasTcp : hasUdp;
@@ -312,25 +322,23 @@ function RuleFormView({ mode, rule, nodes, rules, onClose, onSaved }: Props) {
               };
             })} />
           </Field>
-
-          <Field label="目标" htmlFor="r-target" className="col-span-8" error={err("target")}>
-            <Input id="r-target" className={inputCls} value={f.target} placeholder="host:port" autoComplete="off" autoCapitalize="none" spellCheck={false}
-              aria-invalid={!!err("target")} onChange={(e) => set("target", e.target.value)} onBlur={onTargetBlur} />
+          <Field label="PROXY protocol" className="sm:col-span-4" error={err("proxy_protocol")}
+            hint={hasTcp && f.proxy_protocol !== "0" ? "落地需 acceptProxyProtocol" : undefined}>
+            <Segments label="PROXY protocol" invalid={!!err("proxy_protocol")} items={["0", "1", "2"].map((v) => ({
+              label: v === "0" ? "off" : `v${v}`, on: (hasTcp ? f.proxy_protocol : "0") === v, disabled: !hasTcp,
+              title: hasTcp ? undefined : "仅 TCP", onClick: () => set("proxy_protocol", v),
+            }))} />
           </Field>
-          <Field label="UDP 端口" htmlFor="r-uport" className="col-span-4" error={err("udp_port")}>
-            <Input id="r-uport" className={inputCls} inputMode="numeric" autoComplete="off" disabled={f.proto !== "both"} value={f.proto === "both" ? f.udp_port : ""}
-              placeholder={!hasUdp ? "off" : hasTcp ? "同 TCP" : "同目标"} aria-invalid={!!err("udp_port")} onChange={(e) => set("udp_port", e.target.value.trim())} />
-          </Field>
-
           <Field label="转发方式" className="sm:col-span-4">
             <Segments label="转发方式" items={[
               { label: "直连", on: !tunnel, onClick: () => update((p) => withTunnel(p, "0")) },
               { label: "TLS 隧道", on: tunnel, onClick: () => { if (!tunnel) update((p) => withTunnel(p, usableExits.length === 1 ? String(usableExits[0].id) : "")); } },
             ]} />
           </Field>
-          <Field label="隧道出口" htmlFor="r-exit" className="sm:col-span-8" error={err("tunnel_exit_id")}>
-            <Select value={tunnel ? f.tunnel_exit_id : ""} onValueChange={(v) => v && update((p) => withTunnel(p, v))} disabled={!tunnel}>
-              <SelectTrigger id="r-exit" className={inputCls} aria-invalid={!!err("tunnel_exit_id")}><SelectValue placeholder={tunnel ? "选择出口节点" : "off"} /></SelectTrigger>
+          {tunnel && (
+          <Field label="隧道出口" htmlFor="r-exit" error={err("tunnel_exit_id")}>
+            <Select value={f.tunnel_exit_id} onValueChange={(v) => v && update((p) => withTunnel(p, v))}>
+              <SelectTrigger id="r-exit" className={inputCls} aria-invalid={!!err("tunnel_exit_id")}><SelectValue placeholder="选择出口节点" /></SelectTrigger>
               <SelectContent>
                 {exits.map((n) => (
                   <SelectItem key={n.id} value={String(n.id)} disabled={!canBeExit(n)}>
@@ -343,15 +351,8 @@ function RuleFormView({ mode, rule, nodes, rules, onClose, onSaved }: Props) {
               </SelectContent>
             </Select>
           </Field>
-
-          <Field label="PROXY protocol" className="sm:col-span-4" error={err("proxy_protocol")}
-            hint={hasTcp && f.proxy_protocol !== "0" ? "落地需 acceptProxyProtocol" : undefined}>
-            <Segments label="PROXY protocol" invalid={!!err("proxy_protocol")} items={["0", "1", "2"].map((v) => ({
-              label: v === "0" ? "off" : `v${v}`, on: (hasTcp ? f.proxy_protocol : "0") === v, disabled: !hasTcp,
-              title: hasTcp ? undefined : "仅 TCP", onClick: () => set("proxy_protocol", v),
-            }))} />
-          </Field>
-          <Field label="限速（单向）" htmlFor="r-rate" className="col-span-7 sm:col-span-5" error={err("rate_limit")} extra={kbps && f.rate_unit !== "kbs" ? `${kbps} KB/s` : undefined}>
+          )}
+          <Field label="限速（单向）" htmlFor="r-rate" className="col-span-7 sm:col-span-6" error={err("rate_limit")} extra={kbps && f.rate_unit !== "kbs" ? `${kbps} KB/s` : undefined}>
             <div className="flex gap-1">
               <Input id="r-rate" className={inputCls} inputMode="decimal" autoComplete="off" value={f.rate_limit} placeholder="不限" aria-invalid={!!err("rate_limit")}
                 onChange={(e) => set("rate_limit", e.target.value.trim())} />
@@ -361,15 +362,23 @@ function RuleFormView({ mode, rule, nodes, rules, onClose, onSaved }: Props) {
               </Select>
             </div>
           </Field>
-          <Field label="配额 GB" htmlFor="r-quota" className="col-span-5 sm:col-span-3" error={err("quota_gb")}>
+          <Field label="配额 GB" htmlFor="r-quota" className="col-span-5 sm:col-span-6" error={err("quota_gb")}>
             <Input id="r-quota" className={inputCls} inputMode="decimal" autoComplete="off" value={f.quota_gb} placeholder="不限" title="用尽后停止实例" aria-invalid={!!err("quota_gb")}
               onChange={(e) => set("quota_gb", e.target.value.trim())} />
           </Field>
         </div>
 
-        <div className="mt-3 flex h-5 items-center justify-between border-t pt-3 text-[11px] text-muted-foreground">
-          <span>tcp_pool 参数{advCount > 0 && <span className="ml-2 text-primary">已改 {advCount}</span>}</span>
-          {advCount > 0 && <button type="button" className="rounded px-1 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50" onClick={() => set("advanced", {})}>全部恢复默认</button>}
+        <Fold className="mt-3 border-t pt-1" open={advOpen} onOpenChange={setAdvOpen} note={!advOpen && advNote}
+          actions={advOpen && advCount > 0 && <button type="button" className="shrink-0 rounded px-1 text-[11px] text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50" onClick={() => set("advanced", {})}>tcp_pool 恢复默认</button>}>
+        <div className="mb-2.5 grid grid-cols-12 gap-x-3 gap-y-2.5">
+          <Field label="监听 IP" htmlFor="r-lip" className="col-span-6" error={err("listen_ip")}>
+            <Input id="r-lip" className={inputCls} value={f.listen_ip} placeholder="0.0.0.0" autoComplete="off" spellCheck={false}
+              aria-invalid={!!err("listen_ip")} onChange={(e) => set("listen_ip", e.target.value)} />
+          </Field>
+          <Field label="UDP 端口" htmlFor="r-uport" className="col-span-6" error={err("udp_port")}>
+            <Input id="r-uport" className={inputCls} inputMode="numeric" autoComplete="off" disabled={f.proto !== "both"} value={f.proto === "both" ? f.udp_port : ""}
+              placeholder={!hasUdp ? "off" : hasTcp ? "同 TCP" : "同目标"} aria-invalid={!!err("udp_port")} onChange={(e) => set("udp_port", e.target.value.trim())} />
+          </Field>
         </div>
         <div className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-1.5 sm:grid-cols-4">
           {advKeys.map(([k, desc, def, range]) => {
@@ -385,6 +394,7 @@ function RuleFormView({ mode, rule, nodes, rules, onClose, onSaved }: Props) {
             );
           })}
         </div>
+        </Fold>
       </div>
 
       <div className="shrink-0 border-t bg-muted/30 px-4 py-2.5">

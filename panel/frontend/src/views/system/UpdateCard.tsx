@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { ArrowUpCircle, ExternalLink, Loader2, RefreshCw, X } from "lucide-react";
 import { api, errMsg, type UpdateInfo, type UpdateNode } from "@/api";
-import { escTime, fmtRelative } from "@/lib/utils";
+import { fmtRelative } from "@/lib/utils";
 import { usePolling } from "@/lib/usePolling";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -92,7 +92,7 @@ export function UpdateCard() {
       title="版本"
       meta={data.has_update && latest ? <Badge className="py-0">可更新 {latest.tag}</Badge> : latest ? <Badge variant="success" className="py-0">最新</Badge> : <Badge variant="warning" className="py-0">未获取到 Release</Badge>}
       actions={<>
-        <Button size="xs" variant="outline" className="h-6 shadow-none" disabled={busy !== null || working} onClick={check}>
+        <Button size="xs" variant="outline" className="h-6 shadow-none" disabled={busy !== null || working} title={data.checked_at ? `上次检查 ${fmtRelative(data.checked_at)}` : undefined} onClick={check}>
           {busy === "check" ? <Loader2 className="animate-spin" /> : <RefreshCw />}检查更新
         </Button>
         {data.has_update && (
@@ -108,9 +108,6 @@ export function UpdateCard() {
           {latest ? <span className="flex flex-wrap items-center gap-x-2"><span className="font-mono">{latest.tag}</span>
             <a href={latest.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-primary hover:underline">发布说明<ExternalLink className="h-3 w-3" /></a></span> : "-"}
         </KV>
-        <KV k="检查时间"><span title={data.checked_at ? escTime(data.checked_at) : undefined}>{data.checked_at ? fmtRelative(data.checked_at) : "从未"}</span></KV>
-        <KV k="发布时间">{latest?.published_at ? escTime(latest.published_at) : "-"}</KV>
-        <KV k="仓库" className="sm:col-span-2"><span className="break-all font-mono">{data.repo}</span></KV>
         {working && <KV k="升级状态" className="sm:col-span-2"><span className="text-warning">{error ? "主控重启中" : data.status.message || data.status.phase}</span></KV>}
         {data.check_error && <KV k="检查失败" className="sm:col-span-2"><RawError text={data.check_error} /></KV>}
         {data.has_update && !data.self_update && <KV k="在线升级" className="sm:col-span-2"><span className="text-warning">不可用：{data.self_update_reason}</span></KV>}
@@ -123,7 +120,7 @@ export function UpdateCard() {
           <table className="w-full text-xs">
             <thead>
               <tr className="border-b bg-muted/40 text-left text-[11.5px] text-muted-foreground [&>th]:h-7 [&>th]:whitespace-nowrap [&>th]:px-2 [&>th]:font-medium">
-                <th className="!pl-3">节点</th><th>panel</th><th className="w-full">状态</th>
+                <th className="!pl-3">节点</th><th>版本</th><th className="w-full">状态</th>
                 <th className="!pr-3 text-right">
                   {upgradable.length > 0 && (
                     <Button size="xs" variant="outline" className="h-5 px-1.5 shadow-none max-sm:h-7" disabled={busy !== null} onClick={() => upgradeNodes({ all: true }, "all")}>

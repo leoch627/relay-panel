@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
+import { Fold } from "@/components/common";
 import { confirm } from "@/components/confirm";
 import { Panel, RawError } from "@/views/system/kit";
 
@@ -46,6 +47,7 @@ export function AlertCard() {
   const request = useCallback((signal: AbortSignal) => api<AlertSettings>("/api/system/alerts", { signal }), []);
   const { data, error, reload } = usePolling(request, 30000);
   // null 表示没有未保存的修改，直接跟随服务端
+  const [adv, setAdv] = useState(false);
   const [draft, setDraft] = useState<AlertForm | null>(null);
   const [busy, setBusy] = useState<"save" | "test" | "clear" | null>(null);
 
@@ -57,6 +59,7 @@ export function AlertCard() {
 
   const form = draft ?? toAlertForm(data);
   const set = (patch: Partial<AlertForm>) => setDraft({ ...form, ...patch });
+  const customBase = !!form.api_base && form.api_base.replace(/\/+$/, "") !== "https://api.telegram.org";
   const dirty = draft !== null && alertFormDirty(draft, data);
   const problem = dirty ? alertFormError(form, data) : null;
 
@@ -118,9 +121,13 @@ export function AlertCard() {
             <Field id="alert-chat" label="Chat ID">
               <Input id="alert-chat" autoComplete="off" className={inputClass} placeholder="123456789 / @channel" value={form.chat_id} onChange={(e) => set({ chat_id: e.target.value })} />
             </Field>
+            <Fold className="px-3" open={adv} onOpenChange={setAdv} note={!adv && customBase ? form.api_base : undefined}>
+              <div className="-mx-3">
             <Field id="alert-base" label="API base">
               <Input id="alert-base" autoComplete="off" spellCheck={false} className={inputClass} placeholder="https://api.telegram.org" value={form.api_base} onChange={(e) => set({ api_base: e.target.value })} />
             </Field>
+              </div>
+            </Fold>
           </div>
           <div className="py-1">
             <KindRow id="alert-node" label="节点离线" checked={form.node} onChange={(v) => set({ node: v })}>

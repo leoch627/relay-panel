@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { toast } from "sonner";
-import { AlertCircle, Check, Copy, type LucideIcon } from "lucide-react";
+import { AlertCircle, Check, ChevronRight, Copy, type LucideIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { toneBg, type Tone } from "@/lib/ruleState";
 import { Button } from "@/components/ui/button";
@@ -148,4 +148,24 @@ export function nodeOptionLabel(n: NodeInfo) {
 
 export function nodeTone(n: Pick<NodeInfo, "online" | "deleting">): Tone {
   return n.deleting ? "warning" : n.online ? "success" : "destructive";
+}
+
+/** 默认收起的「高级配置」。note 在收起时也显示，用来标出非默认值 */
+export function Fold({ open, onOpenChange, note, title = "高级配置", actions, children, className }: {
+  open: boolean; onOpenChange: (v: boolean) => void; note?: ReactNode; title?: string; actions?: ReactNode; children: ReactNode; className?: string;
+}) {
+  return (
+    <div className={className}>
+      <div className="flex min-h-8 items-center gap-2">
+        <button type="button" aria-expanded={open} onClick={() => onOpenChange(!open)}
+          className="flex min-w-0 flex-1 items-center gap-1.5 rounded py-1 text-left text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
+          <ChevronRight className={cn("h-3.5 w-3.5 shrink-0 transition-transform", open && "rotate-90")} />
+          <span className="shrink-0">{title}</span>
+          {note && <span className="min-w-0 truncate font-mono text-[11px] text-primary">{note}</span>}
+        </button>
+        {actions}
+      </div>
+      {open && children}
+    </div>
+  );
 }

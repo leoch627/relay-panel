@@ -72,7 +72,7 @@ export function RulesTable(p: TableProps) {
       tunnel: clamp(longest(rules, (r) => r.tunnel ? `TLS→${r.tunnel.exit_name}` : ""), 60, 120), limit: clamp(longest(rules, (r) => fmtLimit(r.rate_limit_kbps)), 60, 90),
       traffic: clamp(longest(rules, trafficText), 96, 146), conns: 56, latency: clamp(longest(rules, (r) => (r.probe && !r.probe.ok ? probeReason(r.probe.err) : "")), 86, box.width < 1100 ? 100 : 146), state: 70, owner: clamp(longest(rules, (r) => r.owner), 52, 90),
     };
-    const available = COLUMNS.map((c) => c.key).filter((k) => k !== "owner" || p.showOwner);
+    const available = COLUMNS.map((c) => c.key).filter((k) => (k === "owner" ? p.showOwner : k === "tunnel" ? prefs.tunnel || rules.some((r) => r.tunnel_exit_id) : true));
     const tag = clamp(longest(rules, (r) => r.tag) + 50, 130, 200);
     const fixed = 46 + tag + 54;
     // 先让备注显示全，剩下的给没显示全的目标和 RTT 错误原文
@@ -80,12 +80,13 @@ export function RulesTable(p: TableProps) {
     const want = rules.reduce((m, r) => Math.max(m, px(r.tag) + (r.group ? 44 : 0) + (r.remark ? px(r.remark) + 6 : 0) + 30), 0);
     const extra = Math.max(0, Math.min(want, 240) - tag);
     const l = layoutColumns(box.width, natural, fixed, prefs, available, extra);
-    const spare = Math.max(0, box.width - l.total);
+    const pv = l.merged.has("proxy") ? 22 : 0; // PROXY 版本并到协议列，要多留位置
+    const spare = Math.max(0, box.width - l.total - pv);
     const first = Math.min(spare, extra);
     const cut = l.cols.includes("target") && natural.target >= 250;
     const share = (spare - first) / ((cut ? 2 : 0) + (l.cols.includes("latency") ? 2 : 0) + 2);
-    const width: Record<string, number> = { ...natural, tag: tag + first + share * 2, target: natural.target + (cut ? share * 2 : 0), latency: natural.latency + share * 2 };
-    return { ...l, width, total: Math.max(l.total, box.width) };
+    const width: Record<string, number> = { ...natural, proto: natural.proto + pv, tag: tag + first + share * 2, target: natural.target + (cut ? share * 2 : 0), latency: natural.latency + share * 2 };
+    return { ...l, width, total: Math.max(l.total + pv, box.width) };
   }, [rules, prefs, box.width, p.showOwner]);
 
   // 键盘移动时把当前行滚进视野

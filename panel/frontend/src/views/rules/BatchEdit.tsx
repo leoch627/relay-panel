@@ -8,6 +8,7 @@ import { fmtLimit, parseLimit, parseQuota } from "@/lib/ruleEdit";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Fold } from "@/components/common";
 import { Input } from "@/components/ui/input";
 
 type Key = "limit" | "quota" | "proxy" | "host" | "ip";
@@ -37,6 +38,7 @@ export function BatchEdit({ tags, rulesRef, rules, onClose, onDone }: { tags: st
   const [v, setV] = useState({ limit: "", quota: "", proxy: "2", from: "", to: "", ip: "0.0.0.0" });
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [result, setResult] = useState<{ ok: number; left: number; failed: { item: BatchItem; error: string }[] } | null>(null);
+  const [advOpen, setAdvOpen] = useState(false);
   const stop = useRef(false);
 
   const selected = useMemo(() => { const s = new Set(tags); return rules.filter((r) => s.has(r.tag)); }, [tags, rules]);
@@ -96,7 +98,9 @@ export function BatchEdit({ tags, rulesRef, rules, onClose, onDone }: { tags: st
               <span className="text-muted-foreground">→</span>
               <Input aria-label="新 host" className={cn(inputCls, "flex-1")} value={v.to} onChange={(e) => set("host", { to: e.target.value })} placeholder="新 host" />
             </Row>
-            <Row label="监听 IP" on={!!on.ip} onToggle={() => toggle("ip")}><Input aria-label="监听 IP" className={inputCls} value={v.ip} onChange={(e) => set("ip", { ip: e.target.value })} /></Row>
+            <Fold open={advOpen} onOpenChange={setAdvOpen} note={on.ip && !advOpen ? `监听 ${v.ip.trim()}` : undefined}>
+              <Row label="监听 IP" on={!!on.ip} onToggle={() => toggle("ip")}><Input aria-label="监听 IP" className={inputCls} value={v.ip} onChange={(e) => set("ip", { ip: e.target.value })} /></Row>
+            </Fold>
           </fieldset>
         </form>
 
