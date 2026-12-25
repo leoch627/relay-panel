@@ -1,8 +1,8 @@
 import { useCallback, useMemo, type ReactNode } from "react";
 import { api, type NodeInfo, type Overview, type Rule, type TrafficData } from "@/api";
-import { cn, escTime, fmtBytes, fmtNumber, fmtRate, fmtRelative } from "@/lib/utils";
+import { cn, escTime, fmtBytes, fmtNumber, fmtRelative } from "@/lib/utils";
 import { usePolling } from "@/lib/usePolling";
-import { ruleState } from "@/lib/ruleState";
+import { hasIssue, ruleState } from "@/lib/ruleState";
 import { ruleDestinations } from "@/lib/ruleDestinations";
 import { Card } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -84,13 +84,15 @@ export function Dashboard({ isAdmin, onNavigate }: { isAdmin: boolean; onNavigat
   // 用实例真实状态计数：期望运行但节点离线、启动失败的不算运行
   const counts = useMemo(() => {
     if (!rules) return null;
-    const c = { running: 0, stopped: 0, issue: 0, conns: 0, rate: 0, byNode: new Map<number, number>() };
+    const c = { running: 0, stopped: 0, issue: 0, conns: 0, byNode: new Map<number, number>() };
     for (const r of rules) {
-      c[ruleState(r).group]++;
+      const { group } = ruleState(r);
+      if (group !== "issue") c[group]++;
+      if (hasIssue(r)) c.issue++;
       const n = conns(r.stats);
       c.byNode.set(r.node_id, (c.byNode.get(r.node_id) || 0) + n);
       // 离线节点留着的是最后一次上报，不算当前值
-      if (r.status?.active !== "node-offline") { c.conns += n; c.rate += r.stats?.rate_kbps || 0; }
+      if (r.status?.active !== "node-offline") c.conns += n;
     }
     return c;
   }, [rules]);
@@ -114,9 +116,9 @@ export function Dashboard({ isAdmin, onNavigate }: { isAdmin: boolean; onNavigat
 
       <div className="grid grid-cols-2 gap-px overflow-hidden rounded-md border bg-border sm:grid-cols-4 min-[1200px]:flex min-[1200px]:[&>*]:flex-auto">
         <Metric label="规则 运行/总数" sub={counts?.stopped ? `停止 ${counts.stopped}` : undefined}>{counts ? counts.running : d.rules_running}/{d.rules_total}</Metric>
-        <Metric label="异常" tone={issues.length ? "text-destructive" : undefined}>{rules ? issues.length : "-"}</Metric>
+        <Metric label="异常规则" tone={counts?.issue ? "text-destructive" : undefined}>{counts ? counts.issue : "-"}</Metric>
         <Metric label="节点在线" tone={nodesDown ? "text-destructive" : undefined}>{d.nodes_online}/{d.nodes_total}</Metric>
-        <Metric label="conns" sub={counts ? fmtRate(counts.rate) : undefined}>{counts ? fmtNumber(counts.conns) : "-"}</Metric>
+        <Metric label="conns">{counts ? fmtNumber(counts.conns) : "-"}</Metric>
         <Metric label="24h ↓">{traffic ? fmtBytes(traffic.totals.down) : "-"}</Metric>
         <Metric label="24h ↑">{traffic ? fmtBytes(traffic.totals.up) : "-"}</Metric>
         <Metric label="累计" sub={d.users_total ? `${d.users_total} 用户` : undefined}>{fmtBytes(d.traffic_total)}</Metric>

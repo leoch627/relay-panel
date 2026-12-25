@@ -3,7 +3,7 @@ import { ArrowDown, ArrowUp, ChevronRight, MoreHorizontal, Pause, Pencil, Play }
 import type { NodeInfo, Rule } from "@/api";
 import { cn, escTime, fmtBytes } from "@/lib/utils";
 import type { SortDir } from "@/lib/ruleForm";
-import { isHalted, probeView, ruleState, toneText } from "@/lib/ruleState";
+import { isHalted, probeReason, probeView, ruleState, toneText } from "@/lib/ruleState";
 import { fmtLimit, fmtListen, fmtTarget, type EditField } from "@/lib/ruleEdit";
 import { COLUMNS, layoutColumns, ruleUsed, type ColKey, type ColPrefs, type ColWidths, type RuleSortKey } from "@/lib/ruleTable";
 import type { RulePatch } from "@/lib/rulePatch";
@@ -70,7 +70,7 @@ export function RulesTable(p: TableProps) {
       node: clamp(longest(rules, (r) => r.node_name) + 14, 70, 120), port: clamp(longest(rules, fmtListen), 66, 160),
       target: clamp(longest(rules, (r) => fmtTarget(r)), 130, 250), proto: 40, proxy: 52,
       tunnel: clamp(longest(rules, (r) => r.tunnel ? `TLS→${r.tunnel.exit_name}` : ""), 60, 120), limit: clamp(longest(rules, (r) => fmtLimit(r.rate_limit_kbps)), 60, 90),
-      traffic: clamp(longest(rules, trafficText), 96, 146), conns: 56, latency: 86, state: 70, owner: clamp(longest(rules, (r) => r.owner), 52, 90),
+      traffic: clamp(longest(rules, trafficText), 96, 146), conns: 56, latency: clamp(longest(rules, (r) => (r.probe && !r.probe.ok ? probeReason(r.probe.err) : "")), 86, box.width < 1100 ? 100 : 146), state: 70, owner: clamp(longest(rules, (r) => r.owner), 52, 90),
     };
     const available = COLUMNS.map((c) => c.key).filter((k) => k !== "owner" || p.showOwner);
     const tag = clamp(longest(rules, (r) => r.tag) + 50, 130, 200);
@@ -203,7 +203,7 @@ export function RulesTable(p: TableProps) {
         const probe = pv && (r.probe?.ok ? pv.label : r.probe?.err || pv.label);
         const title = [showState && st.label, probe && `${probe}  ${escTime(r.probe?.at)}`].filter(Boolean).join("，");
         if (showState) return plain(<span className={toneText[st.tone]}>{st.label}</span>, title);
-        return plain(pv ? <span className={cn("font-mono", pv.tone !== "success" && toneText[pv.tone])}>{probe}</span> : dash, title);
+        return plain(pv ? <span className={cn("font-mono", pv.tone !== "success" && toneText[pv.tone])}>{r.probe?.ok ? pv.label : probeReason(r.probe?.err) || pv.label}</span> : dash, title);
       }
       case "state": return plain(st.group === "running" && st.tone === "success" ? null : <span className={toneText[st.tone]}>{st.label}</span>, r.status.started_at ? `启动 ${escTime(r.status.started_at)}，重启 ${r.status.restarts || 0} 次` : undefined);
       case "owner": return plain(r.owner, r.owner, r.my_rule ? "" : "text-muted-foreground");
@@ -253,7 +253,7 @@ export function RulesTable(p: TableProps) {
                       {groupSize(r) > 1 && <span className="shrink-0 text-[10px] text-muted-foreground">组×{groupSize(r)}</span>}
                       <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">{r.remark}</span>
                       <span className={cn("max-w-[45%] shrink-0 truncate font-mono text-[11px]", toneText[st.group === "running" ? probeView(r)?.tone || "secondary" : st.tone])}>
-                        {st.group !== "running" ? st.label : r.probe ? (r.probe.ok ? `${r.probe.ms} ms` : r.probe.err || probeView(r)?.label) : ""}
+                        {st.group !== "running" ? st.label : r.probe ? (r.probe.ok ? `${r.probe.ms} ms` : probeReason(r.probe.err) || probeView(r)?.label) : ""}
                       </span>
                     </div>
                     <div className="mt-0.5 flex gap-1.5 font-mono text-[11px] text-muted-foreground">

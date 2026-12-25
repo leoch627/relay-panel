@@ -25,6 +25,15 @@ export function ruleState(r: Pick<Rule, "status" | "desired_state" | "over_quota
   }
 }
 
+// 实例在跑但目标探测失败或 TLS 隧道断开，也要算进异常；UDP 无响应（soft）不能说明目标不通，不算
+export function hasIssue(r: Rule) {
+  const { group } = ruleState(r);
+  return group === "issue" || (group === "running" && ((!!r.probe && !r.probe.ok && !r.probe.soft) || r.tunnel?.active === "inactive"));
+}
+
+/** 探测错误只留最后一段原因，如 "dial tcp 1.2.3.4:443: connect: connection refused" 取 "connection refused" */
+export const probeReason = (err?: string) => err?.split(": ").pop() || "";
+
 export function isHalted(r: Rule) {
   return (r.desired_state || "running") !== "running" || r.over_quota || !!r.stats?.over_quota;
 }

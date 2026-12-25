@@ -8,7 +8,7 @@ import { cn, escTime } from "@/lib/utils";
 import { usePolling } from "@/lib/usePolling";
 import { readHashParams, writeHashParams } from "@/lib/route";
 import type { SortDir } from "@/lib/ruleForm";
-import { isHalted, ruleState } from "@/lib/ruleState";
+import { isHalted, hasIssue, ruleState } from "@/lib/ruleState";
 import { hasToken, matchQuery, parseQuery, toggleToken } from "@/lib/ruleQuery";
 import { fmtListen, fmtTarget, groupMembers } from "@/lib/ruleEdit";
 import { COLUMNS, SORT_KEYS, sortRuleRows, type ColPrefs, type RuleSortKey } from "@/lib/ruleTable";
@@ -124,10 +124,14 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
   // 状态计数跟随其他筛选条件
   const counts = useMemo(() => {
     const c = { all: matched.length, running: 0, stopped: 0, issue: 0 };
-    for (const r of matched) c[ruleState(r).group]++;
+    for (const r of matched) {
+      const { group } = ruleState(r);
+      if (group !== "issue") c[group]++;
+      if (hasIssue(r)) c.issue++;
+    }
     return c;
   }, [matched]);
-  const sorted = useMemo(() => sortRuleRows(status === "all" ? matched : matched.filter((r) => ruleState(r).group === status), sort.key, sort.dir), [matched, status, sort]);
+  const sorted = useMemo(() => sortRuleRows(status === "all" ? matched : matched.filter((r) => (status === "issue" ? hasIssue(r) : ruleState(r).group === status)), sort.key, sort.dir), [matched, status, sort]);
 
   // 编辑期间冻结行的顺序和范围：移动 DOM 会让输入框失焦，被筛掉则会丢掉输入
   const frozen = useRef<string[]>([]);
@@ -290,7 +294,7 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
               if (e.key === "Escape") { if (q) patchView({ q: "" }); else e.currentTarget.blur(); }
               else if ((e.key === "Enter" || e.key === "ArrowDown") && !e.nativeEvent.isComposing && rows[0]) { e.preventDefault(); e.currentTarget.blur(); setActive(rows[0].tag); }
             }}
-            placeholder="/  node:HK port:20001 proxy:v2 state:issue 关键字"
+            placeholder="node:HK port:20001 proxy:v2  /"
             className="h-7 w-full rounded-md border border-input bg-card pl-7 pr-7 font-mono text-xs outline-none placeholder:text-muted-foreground/60 focus-visible:border-ring"
           />
           {q && <button type="button" aria-label="清空搜索" onClick={() => patchView({ q: "" })} className="absolute right-1.5 top-1.5 rounded p-0.5 text-muted-foreground hover:text-foreground"><X className="h-3 w-3" /></button>}

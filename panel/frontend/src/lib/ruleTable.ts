@@ -1,6 +1,6 @@
 import type { Rule } from "@/api";
 import type { SortDir } from "./ruleForm";
-import { ruleState } from "./ruleState";
+import { hasIssue, ruleState } from "./ruleState";
 import { fmtTarget } from "./ruleEdit";
 
 export type ColKey = "node" | "port" | "target" | "proto" | "proxy" | "tunnel" | "limit" | "traffic" | "conns" | "latency" | "state" | "owner";
@@ -29,7 +29,7 @@ function sortValue(r: Rule, key: RuleSortKey): string | number {
     case "traffic": return ruleUsed(r);
     case "conns": return (r.stats?.conns || 0) + (r.stats?.udp || 0);
     case "latency": return r.probe?.ok ? r.probe.ms : Infinity;
-    case "state": return STATE_ORDER[ruleState(r).group];
+    case "state": return STATE_ORDER[hasIssue(r) ? "issue" : ruleState(r).group];
     case "owner": return r.owner || "";
   }
 }

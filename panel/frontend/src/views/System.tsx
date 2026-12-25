@@ -84,7 +84,7 @@ export function System() {
   const { data, error, reload } = usePolling(request, 15000);
   return (
     <div>
-      <Toolbar title="系统" />
+      <Toolbar title="系统调优" />
       <ErrorBanner message={error} />
       <div className="grid items-start gap-3 xl:grid-cols-2">
         <div className="grid min-w-0 gap-3">

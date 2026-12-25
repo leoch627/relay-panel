@@ -1,5 +1,5 @@
 import type { Rule } from "@/api";
-import { ruleState } from "./ruleState";
+import { hasIssue, ruleState } from "./ruleState";
 
 // 搜索语法：空格分隔，不同键之间是「与」，同一个键多次出现是「或」，键前加 - 取反。
 // 不认识的键（如 1.2.3.4:443）按普通关键字处理，兼容旧链接里的 q。
@@ -18,6 +18,7 @@ export function parseQuery(q: string): Token[] {
 
 const ON = new Set(["on", "yes", "1", "any", "true"]), OFF = new Set(["off", "no", "0", "none", "false", "-"]);
 const STATES: Record<string, (r: Rule) => boolean> = {
+  issue: hasIssue,
   failed: (r) => r.status?.active === "failed",
   offline: (r) => r.status?.active === "node-offline",
   over: (r) => r.over_quota || !!r.stats?.over_quota,

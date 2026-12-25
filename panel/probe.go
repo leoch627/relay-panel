@@ -38,8 +38,8 @@ func probeOne(host string, port int, soft bool) *ProbeResult {
 	res := &ProbeResult{At: time.Now().Format(time.RFC3339), Soft: soft}
 	if err != nil {
 		res.Err = err.Error()
-		if len(res.Err) > 80 {
-			res.Err = res.Err[:80]
+		if len(res.Err) > 200 {
+			res.Err = res.Err[:200]
 		}
 		return res
 	}

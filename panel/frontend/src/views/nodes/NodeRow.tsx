@@ -66,7 +66,7 @@ export function NodeRow({ n, open, onToggle, ...a }: { n: NodeInfo; open: boolea
           {m.mem_total ? <div className="w-[90px]"><div className="text-[10.5px] leading-4 tracking-tight">{fmtBytes(used).replace(" ", "")}/{fmtBytes(m.mem_total).replace(" ", "")}</div><Meter value={(used / m.mem_total) * 100} className="h-1" /></div> : dash}
         </TableCell>
         <TableCell className={td}>
-          {m.os || m.kernel ? <div className="max-w-20 leading-[15px] min-[1400px]:max-w-32 2xl:max-w-64" title={`${m.os || "-"}\n${m.kernel || "-"}`}><div className="truncate">{m.os || "-"}</div><div className="truncate font-mono text-[11px] text-muted-foreground">{m.kernel || "-"}</div></div> : dash}
+          {m.os || m.kernel ? <div className="max-w-28 truncate min-[1400px]:max-w-44 2xl:max-w-72" title={`${m.os || "-"}\n${m.kernel || "-"}`}>{m.os || "-"} <span className="font-mono text-[11px] text-muted-foreground">{m.kernel}</span></div> : dash}
         </TableCell>
         <TableCell className={cn(td, "tabular", !n.online && "text-destructive")} title={n.last_seen ? escTime(n.last_seen) : undefined}>{fmtRelative(n.last_seen)}</TableCell>
         <TableCell className={cn(td, "pr-1 text-right")}><div className="inline-flex">{actions.map((x) => <IconBtn key={x.label} {...x} className="sm:w-[22px]" />)}</div></TableCell>
