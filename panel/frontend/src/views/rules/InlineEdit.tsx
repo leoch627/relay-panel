@@ -30,14 +30,13 @@ export function InlineEdit({ rule, rules, field, onSave, onClose, onTab, dirtyRe
   const members = groupMembers(rule, rules);
   const conflict = parsed.error ? undefined : listenConflict(members, rules, parsed.patch);
   const problem = parsed.error || (conflict && `监听与 ${conflict.tag} 冲突`);
-  const { restarts } = editImpact(members);
+  const { restarts, conns } = editImpact(members, parsed.patch);
   const quota = parsed.patch.traffic_quota_bytes;
   const lifts = quota !== undefined && (quota === 0 || quota > rule.traffic_quota_bytes) &&
     members.some((m) => isHalted(m) && (m.desired_state || "running") === "running");
   const hints = [
     parsed.note,
     members.length > 1 && `同步 ${members.length} 节点`,
-    restarts > 0 && `保存将重启${restarts > 1 ? ` ${restarts} 个` : ""}实例`,
     lifts && "解除超额并启动",
   ].filter(Boolean);
 
@@ -103,9 +102,10 @@ export function InlineEdit({ rule, rules, field, onSave, onClose, onTab, dirtyRe
           <button type="button" title="取消 Esc" aria-label="取消" onClick={onClose} className="grid h-6 w-6 place-items-center rounded text-muted-foreground hover:bg-accent"><X className="h-3.5 w-3.5" /></button>
         </>}
       </div>
-      {(shown || hints.length > 0) && (
+      {(shown || restarts > 0 || hints.length > 0) && (
         <div className="border-t px-2 py-1 text-[11px] leading-4">
           {shown && <div role="alert" className="select-text whitespace-normal break-words text-destructive">{shown}</div>}
+          {!shown && restarts > 0 && <div className="whitespace-normal text-warning">保存将重启{restarts > 1 && ` ${restarts} 个`}实例，断开{conns > 0 ? ` ${conns} 个` : "现有"}连接</div>}
           {hints.length > 0 && <div className="whitespace-normal text-muted-foreground">{hints.join(" · ")}</div>}
         </div>
       )}

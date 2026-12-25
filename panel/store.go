@@ -614,9 +614,9 @@ func (s *Store) upsertRuleLocked(r *Rule) error {
 	return nil
 }
 
-// SetRuleGroup 只修改规则的组名，不推进 UpdatedAt（节点按它判断是否重启实例）。
+// SetRuleMeta 只修改规则的组名和备注，不推进 UpdatedAt（节点按它判断是否重启实例）。
 // from 用于防止与并发编辑互相覆盖。
-func (s *Store) SetRuleGroup(tag, from, to string) error {
+func (s *Store) SetRuleMeta(tag, from, to, remark string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, x := range s.st.Rules {
@@ -624,9 +624,10 @@ func (s *Store) SetRuleGroup(tag, from, to string) error {
 			if x.Group != from {
 				return fmt.Errorf("规则 %s 的分组已被修改，请刷新后重试", tag)
 			}
-			x.Group = to
+			oldRemark := x.Remark
+			x.Group, x.Remark = to, remark
 			if err := s.saveLocked(); err != nil {
-				x.Group = from
+				x.Group, x.Remark = from, oldRemark
 				return err
 			}
 			return nil

@@ -26,9 +26,10 @@ export function fmtLimit(kbps: number) {
   return `${value} ${{ mbps: "Mbps", mbs: "MB/s", kbs: "KB/s" }[unit]}`;
 }
 
-// 改了配置就会推进版本号，节点据此重启实例，备注也不例外；已停止或超额的实例不会被拉起
-export function editImpact(members: Rule[]) {
-  return { instances: members.length, restarts: members.filter((r) => !isHalted(r)).length };
+// 只改备注不会重启；其他改动会推进版本号，节点据此重启实例。已停止或超额的实例不会被拉起
+export function editImpact(members: Rule[], patch: RulePatch) {
+  const hit = Object.keys(patch).some((k) => k !== "remark") ? members.filter((r) => !isHalted(r)) : [];
+  return { instances: members.length, restarts: hit.length, conns: hit.reduce((n, r) => n + (r.stats?.conns || 0) + (r.stats?.udp || 0), 0) };
 }
 
 export function groupMembers(r: Rule, rules: Rule[]) {

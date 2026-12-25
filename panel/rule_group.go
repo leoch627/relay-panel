@@ -64,13 +64,18 @@ func memberTag(base string, nodeID int64, taken func(string) bool) string {
 	return ""
 }
 
+type relabel struct {
+	rule          *Rule
+	group, remark string
+}
+
 type groupPlan struct {
-	updates []*Rule // 已有成员且转发配置有变化，保留 tag/节点
-	regroup []*Rule // 已有成员加入组：配置没变只改组名元数据，不重启实例
-	leave   []*Rule // 组只剩一台时，最后一步清掉幸存成员的组名（删除其他成员成功后）
-	creates []*Rule // 新增节点上的成员
-	deletes []*Rule // 被移出的成员
-	group   string  // 结果组名（只剩一台时为空）
+	updates []*Rule   // 已有成员且转发配置有变化，保留 tag/节点
+	relabel []relabel // 转发配置没变，只改组名或备注，不重启实例
+	leave   []*Rule   // 组只剩一台时，最后一步清掉幸存成员的组名（删除其他成员成功后）
+	creates []*Rule   // 新增节点上的成员
+	deletes []*Rule   // 被移出的成员
+	group   string    // 结果组名（只剩一台时为空）
 }
 
 // planGroup 按 req 的共享配置和目标节点集合规划组成员变化，全部校验通过才返回。
@@ -121,15 +126,15 @@ func (a *API) planGroup(req *ruleDTO, nodeIDs []int64, members []*Rule, base, gr
 			if group == "" && m.Group != "" {
 				//退出分组放到最后：中途失败时它仍在组里，重试还能走组编辑把其他节点删掉
 				rl.Group = m.Group
-				plan.leave = append(plan.leave, m)
+				plan.leave = append(plan.leave, rl)
 			}
 			switch {
 			case !sameRuleConfig(m, rl) || !a.sd.LocalApplied(m):
 				plan.updates = append(plan.updates, rl)
-			case m.Group != rl.Group:
-				plan.regroup = append(plan.regroup, m)
+			case m.Group != rl.Group || m.Remark != rl.Remark:
+				plan.relabel = append(plan.relabel, relabel{m, rl.Group, rl.Remark})
 			}
-			// 配置和组名都没变：不动它，避免无谓重启断开现有连接
+			// 其余情况什么都没变：不动它，避免无谓重启断开现有连接
 		} else {
 			plan.creates = append(plan.creates, rl)
 		}
@@ -137,12 +142,13 @@ func (a *API) planGroup(req *ruleDTO, nodeIDs []int64, members []*Rule, base, gr
 	return plan, 200, ""
 }
 
-// sameRuleConfig 判断两条规则的转发配置是否一致（不含 tag/节点/归属/运行状态）。
+// sameRuleConfig 判断两条规则的转发配置是否一致（不含 tag/节点/归属/备注/运行状态），
+// 一致时不需要重启实例。
 func sameRuleConfig(a, b *Rule) bool {
 	return a.ListenIP == b.ListenIP && a.ListenPort == b.ListenPort && a.RemoteHost == b.RemoteHost &&
 		a.EnableTCP == b.EnableTCP && a.EnableUDP == b.EnableUDP &&
 		(!a.EnableTCP || a.RemoteTCPPort == b.RemoteTCPPort) && (!a.EnableUDP || a.RemoteUDPPort == b.RemoteUDPPort) && maps.Equal(a.Advanced, b.Advanced) &&
-		a.Remark == b.Remark && a.RateLimitKBps == b.RateLimitKBps && a.TrafficQuotaBytes == b.TrafficQuotaBytes &&
+		a.RateLimitKBps == b.RateLimitKBps && a.TrafficQuotaBytes == b.TrafficQuotaBytes &&
 		ruleProxyProtocol(a) == ruleProxyProtocol(b) && a.TunnelExitID == b.TunnelExitID
 }
 
@@ -175,12 +181,13 @@ func (a *API) executeGroup(plan *groupPlan, ownerID int64, oldNodes map[string]i
 			firstErr = err
 		}
 	}
-	for _, rl := range plan.regroup {
-		if err := a.store.SetRuleGroup(rl.Tag, rl.Group, plan.group); err != nil {
+	for _, x := range plan.relabel {
+		rl := x.rule
+		if err := a.store.SetRuleMeta(rl.Tag, rl.Group, x.group, x.remark); err != nil {
 			note(fmt.Errorf("%s 保存失败: %w", rl.Tag, err))
 			continue
 		}
-		rl.Group = plan.group
+		rl.Group, rl.Remark = x.group, x.remark
 		saved = append(saved, rl)
 	}
 	for _, rl := range plan.updates {
@@ -222,7 +229,7 @@ func (a *API) executeGroup(plan *groupPlan, ownerID int64, oldNodes map[string]i
 		return saved, firstErr
 	}
 	for _, rl := range plan.leave {
-		note(a.store.SetRuleGroup(rl.Tag, rl.Group, ""))
+		note(a.store.SetRuleMeta(rl.Tag, rl.Group, "", rl.Remark))
 	}
 	return saved, firstErr
 }
