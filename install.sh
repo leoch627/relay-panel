@@ -48,9 +48,63 @@ detect_prebuilt_arch() {
     esac
 }
 
-repo_clone_url() {
-    local repo="${TCP_POOL_REPO:-Xeloan/TCP-preconnection-relay}"
-    printf 'https://github.com/%s.git' "$repo"
+# ---------- GitHub 下载（国内 IP 自动走镜像） ----------
+# 国内：先镜像后直连；海外：只直连；查不到归属地：先直连后镜像。
+# GH_PROXY=https://前缀/ 指定镜像，GH_PROXY=none 关闭镜像。
+GH_MIRROR="https://ghfast.top/"
+GH_ROUTES=()
+GH_COUNTRY=""
+# 本机出口 IP 的国家代码，查不到时为 unknown
+gh_country() {
+    if [ -z "$GH_COUNTRY" ]; then
+        GH_COUNTRY="$(curl -fsS -m 4 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^loc=\([A-Z][A-Z]\).*/\1/p' || true)"
+        [ -n "$GH_COUNTRY" ] || GH_COUNTRY="$(curl -fsS -m 4 https://ipinfo.io/country 2>/dev/null | sed -n 's/^\([A-Z][A-Z]\)[[:space:]]*$/\1/p' || true)"
+        [ -n "$GH_COUNTRY" ] || GH_COUNTRY=unknown
+    fi
+}
+
+# 按尝试顺序设置 GH_ROUTES：direct 或镜像前缀
+gh_routes() {
+    [ "${#GH_ROUTES[@]}" -eq 0 ] || return 0
+    case "${GH_PROXY:-}" in
+        none) GH_ROUTES=(direct); return 0 ;;
+        ?*)   GH_ROUTES=("${GH_PROXY%/}/" direct); return 0 ;;
+    esac
+    gh_country
+    case "$GH_COUNTRY" in
+        CN)      GH_ROUTES=("$GH_MIRROR" direct); echo "检测到国内 IP，GitHub 下载走镜像 $GH_MIRROR" >&2 ;;
+        unknown) GH_ROUTES=(direct "$GH_MIRROR") ;;
+        *)       GH_ROUTES=(direct) ;;
+    esac
+}
+
+# 克隆 GitHub 仓库：gh_clone owner/repo 目录 [git 参数...]
+# 镜像拿到的代码用 GitHub API 返回的提交号核对，对不上就丢弃。
+gh_clone() {
+    local repo="$1" dst="$2" ref=HEAD route url want got
+    shift 2
+    [ "${1:-}" != "--branch" ] || ref="$2"
+    gh_routes
+    for route in "${GH_ROUTES[@]}"; do
+        url="https://github.com/${repo}.git"
+        [ "$route" = direct ] || url="$route$url"
+        find "$dst" -mindepth 1 -delete 2>/dev/null || true
+        if ! GIT_TERMINAL_PROMPT=0 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 clone --depth 1 "$@" "$url" "$dst" >&2; then
+            echo "克隆失败: $url" >&2
+            continue
+        fi
+        [ "$route" != direct ] || return 0
+        got="$(git -C "$dst" rev-parse HEAD)"
+        want="$(curl -fsS -m 15 -H 'Accept: application/vnd.github.sha' "https://api.github.com/repos/${repo}/commits/${ref}" 2>/dev/null || true)"
+        if [[ ! "$want" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "警告：连不上 GitHub API，无法核对镜像代码是否被篡改（提交 $got），继续安装。" >&2
+            return 0
+        fi
+        [ "$got" != "$want" ] || return 0
+        echo "镜像代码与 GitHub 不一致（镜像 $got，GitHub $want），已丢弃。" >&2
+    done
+    find "$dst" -mindepth 1 -delete 2>/dev/null || true
+    return 1
 }
 
 binary_works() {
@@ -98,11 +152,11 @@ clone_repo() {
     local dst
     dst="$(mktemp -d /tmp/tcp-pool-src.XXXXXX)"
 
-    local version="${TCP_POOL_VERSION:-}"
+    local version="${TCP_POOL_VERSION:-}" repo="${TCP_POOL_REPO:-Xeloan/TCP-preconnection-relay}"
     if [ -n "$version" ] && [ "$version" != "latest" ]; then
-        git clone --depth 1 --branch "$version" "$(repo_clone_url)" "$dst"
+        gh_clone "$repo" "$dst" --branch "$version" || return 1
     else
-        git clone --depth 1 "$(repo_clone_url)" "$dst"
+        gh_clone "$repo" "$dst" || return 1
     fi
 
     printf '%s' "$dst"
@@ -576,6 +630,33 @@ SERVICE_TEMPLATE="/etc/systemd/system/tcp-pool@.service"
 BIN="/root/tcp_pool"
 INSTALL_URL="${TCP_POOL_INSTALL_URL:-https://raw.githubusercontent.com/Xeloan/TCP-preconnection-relay/main/install.sh}"
 EDITOR_CMD="${EDITOR:-nano}"
+GH_MIRROR="https://ghfast.top/"
+GH_ROUTES=()
+
+GH_COUNTRY=""
+# 本机出口 IP 的国家代码，查不到时为 unknown
+gh_country() {
+    if [ -z "$GH_COUNTRY" ]; then
+        GH_COUNTRY="$(curl -fsS -m 4 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^loc=\([A-Z][A-Z]\).*/\1/p' || true)"
+        [ -n "$GH_COUNTRY" ] || GH_COUNTRY="$(curl -fsS -m 4 https://ipinfo.io/country 2>/dev/null | sed -n 's/^\([A-Z][A-Z]\)[[:space:]]*$/\1/p' || true)"
+        [ -n "$GH_COUNTRY" ] || GH_COUNTRY=unknown
+    fi
+}
+
+# 按尝试顺序设置 GH_ROUTES：direct 或镜像前缀
+gh_routes() {
+    [ "${#GH_ROUTES[@]}" -eq 0 ] || return 0
+    case "${GH_PROXY:-}" in
+        none) GH_ROUTES=(direct); return 0 ;;
+        ?*)   GH_ROUTES=("${GH_PROXY%/}/" direct); return 0 ;;
+    esac
+    gh_country
+    case "$GH_COUNTRY" in
+        CN)      GH_ROUTES=("$GH_MIRROR" direct); echo "检测到国内 IP，GitHub 下载走镜像 $GH_MIRROR" >&2 ;;
+        unknown) GH_ROUTES=(direct "$GH_MIRROR") ;;
+        *)       GH_ROUTES=(direct) ;;
+    esac
+}
 
 need_root() {
     if [ "$(id -u)" -ne 0 ]; then
@@ -1113,7 +1194,15 @@ update_program() {
 
     local tmp
     tmp="$(mktemp)"
-    curl -fsSL "$INSTALL_URL" -o "$tmp"
+    local route ok=0
+    GH_ROUTES=(direct)
+    # 自定义地址原样使用，只有 GitHub 地址才走镜像
+    case "$INSTALL_URL" in https://raw.githubusercontent.com/*|https://github.com/*) GH_ROUTES=(); gh_routes ;; esac
+    for route in "${GH_ROUTES[@]}"; do
+        [ "$route" != direct ] || route=""
+        curl -fsSL --connect-timeout 10 --speed-limit 100 --speed-time 20 "$route$INSTALL_URL" -o "$tmp" && { ok=1; break; }
+    done
+    [ "$ok" = 1 ] || { echo "下载安装脚本失败: $INSTALL_URL"; rm -f "$tmp"; return 1; }
     TCP_POOL_SKIP_PROMPTS=1 bash "$tmp"
     rm -f "$tmp"
     tcp-pool-start || true
