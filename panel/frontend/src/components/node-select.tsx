@@ -11,7 +11,7 @@ export function NodeSelect({ value, onChange, nodes, id }: { value: string; onCh
       <SelectTrigger id={id}><SelectValue /></SelectTrigger>
       <SelectContent>
         <SelectItem value="0">
-          <span className="flex items-center gap-2"><Server className="h-3.5 w-3.5 text-primary" />面板本机</span>
+          <span className="flex items-center gap-2"><Server className="h-3.5 w-3.5 text-primary" />本机（主控服务器）</span>
         </SelectItem>
         {nodes.map((n) => (
           <SelectItem key={n.id} value={String(n.id)} disabled={n.deleting}>
@@ -27,29 +27,20 @@ export function NodeSelect({ value, onChange, nodes, id }: { value: string; onCh
   );
 }
 
-// 多选中转机，面板本机放最后：选多台时每台各开一份同样的转发
+// 多选运行节点：选多台时同一份转发配置在每台上各跑一个实例（规则组）
 export function NodeMultiSelect({ value, onChange, nodes, id, disableLocal }: { value: string[]; onChange: (v: string[]) => void; nodes: NodeInfo[]; id?: string; disableLocal?: boolean }) {
   const toggle = (k: string, on: boolean) => onChange(on ? [...value.filter((x) => x !== k), k] : value.filter((x) => x !== k));
-  const opts = [
-    ...nodes.map((n) => ({ key: String(n.id), label: n.name, node: n as NodeInfo | undefined, blocked: !!n.deleting })),
-    { key: "0", label: "面板本机", node: undefined, blocked: !!disableLocal },
-  ];
+  const opts = [{ key: "0", label: "本机（主控服务器）", node: undefined as NodeInfo | undefined, disabled: !!disableLocal && !value.includes("0") }, ...nodes.map((n) => ({ key: String(n.id), label: n.name, node: n, disabled: !!n.deleting && !value.includes(String(n.id)) }))];
   return (
-    <div id={id} role="group" aria-label="中转机" className="-m-0.5 grid max-h-52 grid-cols-2 gap-2 overflow-y-auto p-0.5">
+    <div id={id} role="group" className="grid max-h-56 gap-1.5 overflow-y-auto rounded-lg border p-2 sm:grid-cols-2">
       {opts.map((o) => {
         const checked = value.includes(o.key);
-        const disabled = o.blocked && !checked;
         return (
-          <label key={o.key} className={cn(
-            "flex min-w-0 cursor-pointer items-center gap-2 rounded-lg border px-3 py-2.5 text-sm transition-colors",
-            checked ? "border-primary/50 bg-primary/[0.06] ring-1 ring-primary/20" : "hover:bg-muted/50",
-            disabled && "cursor-not-allowed opacity-50",
-          )}>
-            <Checkbox checked={checked} disabled={disabled} onCheckedChange={(v) => toggle(o.key, v === true)} />
-            <span className="min-w-0 flex-1 truncate" title={o.label}>{o.label}</span>
-            {!o.node ? <Server className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-              : o.node.online && !o.node.deleting ? <><StatusDot tone="success" /><span className="sr-only">在线</span></>
-              : <span className={cn("shrink-0 text-xs", o.node.deleting ? "text-warning" : "text-destructive")}>{nodeOptionLabel(o.node)}</span>}
+          <label key={o.key} className={cn("flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors", checked ? "bg-primary/[0.06]" : "hover:bg-muted/50", o.disabled && "cursor-not-allowed opacity-50")}>
+            <Checkbox checked={checked} disabled={o.disabled} onCheckedChange={(v) => toggle(o.key, v === true)} />
+            {o.node ? <StatusDot tone={nodeTone(o.node)} /> : <Server className="h-3.5 w-3.5 text-primary" />}
+            <span className="truncate">{o.label}</span>
+            {o.node && <span className="truncate text-xs text-muted-foreground">{nodeOptionLabel(o.node)}</span>}
           </label>
         );
       })}
