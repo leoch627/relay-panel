@@ -41,7 +41,7 @@ export function planBatch(selected: Rule[], rules: Rule[], spec: BatchSpec): Bat
     });
   }
   for (const it of plan.items) {
-    const n = editImpact(it.members);
+    const n = editImpact(it.members, it.patch);
     plan.instances += n.instances;
     plan.restarts += n.restarts;
   }

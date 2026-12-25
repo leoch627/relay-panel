@@ -17,7 +17,7 @@ import (
 
 // panelSemver 是版本号的唯一来源：发布标签必须是 "v"+panelSemver（CI 会校验），
 // 在线升级据此比较新旧。
-const panelSemver = "1.3.8"
+const panelSemver = "1.3.9"
 
 const panelVersion = "relay-panel v" + panelSemver + " (tcp_pool v1.8)"
 
@@ -532,6 +532,15 @@ func (a *API) handleRuleUpdate(w http.ResponseWriter, r *http.Request) {
 	rule.OwnerID = old.OwnerID
 	rule.DesiredState = old.DesiredState
 	rule.Group = old.Group
+	// 只改备注：不推进版本，实例不重启
+	if old.NodeID == rule.NodeID && old.Remark != rule.Remark && sameRuleConfig(old, rule) && a.sd.LocalApplied(old) {
+		if err := a.store.SetRuleMeta(tag, old.Group, old.Group, rule.Remark); err != nil {
+			errJSON(w, 500, "保存失败: "+err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"rule": a.store.GetRule(tag)})
+		return
+	}
 	// Stop the old local instance before publishing the remote assignment.
 	if old.NodeID == 0 && rule.NodeID != 0 {
 		if err := a.sd.DeleteUnit(rule.Tag); err != nil {

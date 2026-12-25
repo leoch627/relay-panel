@@ -252,11 +252,12 @@ test("the diff lists exactly what changed, formatted like the form", () => {
   assert.equal(diffBody(body, { ...body, traffic_quota_bytes: 500 * GB }, name)[0].from, `${500 * GB + 12345} B`);
 });
 
-test("save impact follows the server: any single-rule save restarts, unchanged group members are left alone", () => {
+test("save impact follows the server: config changes restart, remark-only edits and unchanged group members do not", () => {
   const r = { ...base, desired_state: "running", over_quota: false };
   const { form, origin } = open1(r);
   const brief = (x) => ({ restart: x.restart.map((m) => m.node_id), create: x.create, remove: x.remove.map((m) => m.node_id) });
-  assert.deepEqual(brief(saveImpact(r, [r], toBody({ ...form, remark: "x" }, origin, "a"))), { restart: [1], create: [], remove: [] });
+  assert.deepEqual(brief(saveImpact(r, [r], toBody({ ...form, remark: "x" }, origin, "a"))), { restart: [], create: [], remove: [] });
+  assert.deepEqual(brief(saveImpact(r, [r], toBody({ ...form, listen_port: "9" }, origin, "a"))), { restart: [1], create: [], remove: [] });
   assert.deepEqual(brief(saveImpact(r, [r], toBody({ ...form, node_ids: ["2"] }, origin, "a"))), { restart: [], create: [2], remove: [1] });
   assert.deepEqual(brief(saveImpact(r, [r], toBody({ ...form, node_ids: ["1", "2"] }, origin, "a"))), { restart: [], create: [2], remove: [] });
   const stopped = { ...r, desired_state: "stopped" };
@@ -272,6 +273,6 @@ test("save impact follows the server: any single-rule save restarts, unchanged g
   assert.deepEqual(brief(saveImpact(group[0], group, toBody({ ...g.form, node_ids: ["1", "2", "4"] }, g.origin, "g-n1"))), { restart: [], create: [4], remove: [3] });
   assert.deepEqual(brief(saveImpact(group[0], group, toBody({ ...g.form, listen_port: "9" }, g.origin, "g-n1"))).restart, [1, 2, 3]);
   // 组内配置不一致时，不改字段也会同步
-  const drift = [group[0], { ...group[1], remark: "old" }, group[2]];
+  const drift = [group[0], { ...group[1], listen_port: 9 }, group[2]];
   assert.deepEqual(brief(saveImpact(drift[0], drift, open1(drift[0], drift).body)).restart, [2]);
 });

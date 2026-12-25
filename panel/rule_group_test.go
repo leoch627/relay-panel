@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -306,5 +307,82 @@ func TestImportRestoresIntoRenamedGroup(t *testing.T) {
 	testCall(t, mux, "POST", "/api/rules/import", backup)
 	if g := a.store.GetRule("x2").Group; g != renamed {
 		t.Fatalf("restored x2 into %q, want %q", g, renamed)
+	}
+}
+
+func TestRemarkOnlyEditDoesNotRestart(t *testing.T) {
+	a, mux, log := testAPI(t)
+	n1, _ := a.store.CreateNode("a")
+	n2, _ := a.store.CreateNode("b")
+	// 被控节点上的规则：版本不变，节点就不会重启实例
+	remote := testRule("remote", 1)
+	remote.NodeID = n1.ID
+	a.store.UpsertRule(remote)
+	before := a.store.GetRule("remote").UpdatedAt
+	next := *a.store.GetRule("remote")
+	next.Remark = "new"
+	if w := testCall(t, mux, "PUT", "/api/rules/remote", next); w.Code != 200 {
+		t.Fatalf("remote: %d %s", w.Code, w.Body.String())
+	}
+	if got := a.store.GetRule("remote"); got.Remark != "new" || !got.UpdatedAt.Equal(before) {
+		t.Fatalf("remote: remark=%q bumped=%v", got.Remark, !got.UpdatedAt.Equal(before))
+	}
+	// 同时改了转发配置，版本必须推进
+	next.Remark, next.RateLimitKBps = "both", 100
+	if w := testCall(t, mux, "PUT", "/api/rules/remote", next); w.Code != 200 {
+		t.Fatalf("both: %d %s", w.Code, w.Body.String())
+	}
+	if got := a.store.GetRule("remote"); got.Remark != "both" || got.RateLimitKBps != 100 || !got.UpdatedAt.After(before) {
+		t.Fatalf("both: %+v", got)
+	}
+	// 规则组：备注同步到全组，都不重启
+	body := map[string]any{"tag": "g", "listen_port": 31001, "remote_host": "1.2.3.4", "remote_tcp_port": 443,
+		"enable_tcp": true, "node_ids": []int64{n1.ID, n2.ID}}
+	if w := testCall(t, mux, "POST", "/api/rules", body); w.Code != 200 {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	t1, t2 := a.store.GetRule("g-n1").UpdatedAt, a.store.GetRule("g-n2").UpdatedAt
+	body["tag"], body["remark"] = "g-n1", "grp"
+	if w := testCall(t, mux, "PUT", "/api/rules/g-n1", body); w.Code != 200 {
+		t.Fatalf("group: %d %s", w.Code, w.Body.String())
+	}
+	g1, g2 := a.store.GetRule("g-n1"), a.store.GetRule("g-n2")
+	if g1.Remark != "grp" || g2.Remark != "grp" || !g1.UpdatedAt.Equal(t1) || !g2.UpdatedAt.Equal(t2) {
+		t.Fatalf("group remark: %+v %+v", g1, g2)
+	}
+	// 缩到一台并同时改备注：退出分组时不能把旧备注写回去
+	body["node_ids"], body["remark"] = []int64{n1.ID}, "last"
+	body["listen_port"] = 31009
+	if w := testCall(t, mux, "PUT", "/api/rules/g-n1", body); w.Code != 200 {
+		t.Fatalf("shrink: %d %s", w.Code, w.Body.String())
+	}
+	if got := a.store.GetRule("g-n1"); got.Group != "" || got.Remark != "last" || got.ListenPort != 31009 {
+		t.Fatalf("shrink: %+v", got)
+	}
+	// 本机规则：配置已生效且在运行时，不能调用 systemctl restart
+	local := testRule("local", 2)
+	local.ListenPort = 31020
+	a.store.UpsertRule(local)
+	if err := a.applyRule(a.store.GetRule("local"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sc, _ := exec.LookPath("systemctl")
+	if err := os.WriteFile(sc, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_COMMAND_LOG\"\necho active\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if !a.sd.LocalApplied(a.store.GetRule("local")) {
+		t.Fatal("local rule should count as applied")
+	}
+	next = *a.store.GetRule("local")
+	next.Remark = "x"
+	if w := testCall(t, mux, "PUT", "/api/rules/local", next); w.Code != 200 {
+		t.Fatalf("local: %d %s", w.Code, w.Body.String())
+	}
+	calls, _ := os.ReadFile(log)
+	if a.store.GetRule("local").Remark != "x" || strings.Contains(string(calls), "restart") {
+		t.Fatalf("local: remark=%q calls=%q", a.store.GetRule("local").Remark, calls)
 	}
 }

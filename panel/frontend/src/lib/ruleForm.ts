@@ -320,25 +320,25 @@ const sameAdvanced = (a: Record<string, number>, b: Record<string, number>) => {
   return k.length === Object.keys(b).length && k.every((x) => a[x] === b[x]);
 };
 
-// 和服务端 sameRuleConfig 一致：不含标签、节点和运行状态
+// 和服务端 sameRuleConfig 一致：不含标签、节点、备注和运行状态，一致时不重启
 function sameConfig(r: Rule, b: RuleBody): boolean {
   return r.listen_ip === b.listen_ip && r.listen_port === b.listen_port && r.remote_host === b.remote_host &&
     r.enable_tcp === b.enable_tcp && r.enable_udp === b.enable_udp &&
     (!b.enable_tcp || r.remote_tcp_port === b.remote_tcp_port) && (!b.enable_udp || r.remote_udp_port === b.remote_udp_port) &&
-    r.remark === b.remark && r.rate_limit_kbps === b.rate_limit_kbps && r.traffic_quota_bytes === b.traffic_quota_bytes &&
+    r.rate_limit_kbps === b.rate_limit_kbps && r.traffic_quota_bytes === b.traffic_quota_bytes &&
     (r.enable_tcp ? r.proxy_protocol || 0 : 0) === b.proxy_protocol && (r.tunnel_exit_id || 0) === b.tunnel_exit_id &&
     sameAdvanced(r.advanced || {}, b.advanced);
 }
 
 export interface SaveImpact { /** 会重新应用的实例，运行中的会重启 */ apply: Rule[]; restart: Rule[]; create: number[]; remove: Rule[] }
 
-// 保存对实例的影响。单条规则只要 PUT，主控就更新 UpdatedAt（或直接 RestartRule），节点按 revision 变化重启，
-// 改备注也一样；规则组里配置没变的成员不动，所以只增删节点不会重启留下的实例。
+// 保存对实例的影响。主控更新 UpdatedAt（或直接 RestartRule）后，节点按 revision 变化重启；只改备注不更新；
+// 规则组里配置没变的成员不动，所以只增删节点不会重启留下的实例。
 export function saveImpact(rule: Rule, rules: Rule[], b: RuleBody): SaveImpact {
   const runs = (r: Rule) => r.desired_state !== "stopped" && (!r.over_quota || !b.traffic_quota_bytes || b.traffic_quota_bytes > r.traffic_quota_bytes);
   const done = (apply: Rule[], create: number[], remove: Rule[]) => ({ apply, restart: apply.filter(runs), create, remove });
   if (!rule.group && b.node_ids.length === 1) {
-    return b.node_ids[0] === rule.node_id ? done([rule], [], []) : done([], b.node_ids, [rule]);
+    return b.node_ids[0] === rule.node_id ? done(sameConfig(rule, b) && rule.remark !== b.remark ? [] : [rule], [], []) : done([], b.node_ids, [rule]);
   }
   const members = groupOf(rule, rules);
   const kept = members.filter((m, i) => b.node_ids.includes(m.node_id) && members.findIndex((x) => x.node_id === m.node_id) === i);
