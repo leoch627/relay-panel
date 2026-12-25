@@ -27,18 +27,18 @@ export function nodeInstallCommand(origin: string, key: string, tls: TLSInfo | n
   const pin = https && (mode === "pin" || (mode === "auto" && tls?.pin_recommended));
   if (pin && !tls?.fingerprint) throw new Error("无法获取主控证书指纹，请刷新后重试");
   const tlsEnv = pin ? ` PANEL_TLS_FP=${quote(tls!.fingerprint)}` : "";
-  const note = !https ? "当前地址使用 HTTP，节点通信未加密。"
-    : pin ? "直连主控，按所选主控证书指纹校验。"
-    : "按系统 CA 校验 HTTPS 证书，适用于公共证书或由反向代理终止 TLS。";
+  const note = !https ? "当前地址使用 HTTP，和面板的通信没有加密。"
+    : pin ? "直接连面板，用面板自带的证书确认身份。"
+    : "按正规 HTTPS 证书确认面板身份。";
   const fromPanel = source === "panel" && !!info && panelInstallReady(info);
   // 自签证书时 curl 跳过证书校验，脚本和客户端都由命令里的 SHA256 保证没被改过
   const sums = fromPanel ? Object.entries(info.clients).map(([arch, sum]) => `${arch}=${sum}`).sort().join(",") : "";
   const fetchScript = fromPanel
-    ? `# 脚本和程序由主控提供；主控下载失败时才改用 GitHub（国内 IP 自动走镜像）\n` +
+    ? `# 从面板下载；下载失败时才改用 GitHub（国内 IP 自动走镜像）\n` +
       `{ curl -fsSL${pin ? "k" : ""} --connect-timeout 10 -m 60 ${quote(origin + "/install/panel_install.sh")} -o panel_install.sh && echo '${info.script_sha256}  panel_install.sh' | sha256sum -c - ; } || ` +
       `{ ${detectMirror}; ${fromGitHub}; } && \\\n`
     : `# 从 GitHub 下载，国内 IP 自动走 gh-proxy.com 镜像\n${detectMirror}\n${fromGitHub} && \\\n`;
-  return `# 在被控机（root）执行：\n` + fetchScript +
+  return `# 在中转机上用 root 运行：\n` + fetchScript +
     `PANEL_SLAVE=1 PANEL_MASTER_URL=${quote(origin)} PANEL_NODE_KEY=${quote(key)}${tlsEnv}${sums ? ` PANEL_CLIENT_SHA256=${quote(sums)}` : ""} bash panel_install.sh\n\n` +
-    `# ${note}\n# 安装完成后节点上线，在「新建转发」里选择该节点。`;
+    `# ${note}\n# 装好后会自动出现在面板的「中转机」里。`;
 }

@@ -35,6 +35,9 @@ function ChartTooltip({ active, payload, label, range }: TooltipProps<number, st
 // 下载 + 上传堆叠面积图（下载在下、上传叠加在上，顶线即总量）
 export function TrafficChart({ points, range, height = 280 }: { points: TrafficPoint[]; range: string; height?: number }) {
   const data = points.map((p) => ({ t: p.t * 1000, up: p.up, down: p.down }));
+  if (!data.some((p) => p.up + p.down > 0)) {
+    return <div style={{ height }} className="grid place-items-center pl-3 text-[13px] text-muted-foreground">这段时间没有流量</div>;
+  }
   return (
     <div style={{ height }}>
       <ResponsiveContainer width="100%" height="100%">

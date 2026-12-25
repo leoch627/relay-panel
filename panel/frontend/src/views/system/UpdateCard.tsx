@@ -1,57 +1,82 @@
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
-import { ArrowUpCircle, ExternalLink, Loader2, RefreshCw, Server, X } from "lucide-react";
+import { ArrowUpCircle, CheckCircle2, ExternalLink, Loader2, RefreshCw, Server, X } from "lucide-react";
 import { api, errMsg, type UpdateInfo, type UpdateNode } from "@/api";
 import { cn, fmtRelative } from "@/lib/utils";
 import { usePolling } from "@/lib/usePolling";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { StatusDot } from "@/components/common";
+import { CodeBlock, StatusDot } from "@/components/common";
+import { Advanced } from "@/components/form";
 import { confirm } from "@/components/confirm";
 
-function nodeState(n: UpdateNode): { text: string; tone: "muted" | "warning" | "success" | "destructive" } {
-  if (n.upgrade_to) return n.error ? { text: `升级到 ${n.upgrade_to} 失败，稍后重试：${n.error}`, tone: "destructive" } : { text: `等待节点升级到 ${n.upgrade_to}`, tone: "warning" };
-  if (!n.version) return { text: "尚未上报版本", tone: "muted" };
-  if (!n.outdated) return { text: "已是最新", tone: "success" };
-  if (!n.supported) return { text: "该版本不支持远程升级，请在节点上重新执行安装命令", tone: "warning" };
-  return { text: "可升级", tone: "warning" };
+type Kind = "ok" | "unknown" | "outdated" | "pending" | "failed" | "manual";
+
+function nodeKind(n: UpdateNode, haveLatest: boolean): Kind {
+  if (n.upgrade_to) return n.error ? "failed" : "pending";
+  if (!n.version || !haveLatest) return "unknown";
+  if (!n.outdated) return "ok";
+  return n.supported ? "outdated" : "manual";
 }
 
-const stateClass = { muted: "text-muted-foreground", warning: "text-warning", success: "text-success", destructive: "text-destructive" };
+function nodeText(n: UpdateNode, kind: Kind): string {
+  switch (kind) {
+    case "failed": return `更新到 ${n.upgrade_to} 失败：${n.error}`;
+    case "pending": return n.online ? `正在更新到 ${n.upgrade_to}` : `离线，连上后更新到 ${n.upgrade_to}`;
+    case "manual": return "版本太旧，不能自动更新";
+    case "outdated": return "有新版";
+    case "ok": return "已是最新";
+    default: return n.version ? "没查到新版信息" : "还不知道版本";
+  }
+}
+
+const kindClass: Record<Kind, string> = {
+  ok: "text-muted-foreground", unknown: "text-muted-foreground", outdated: "text-muted-foreground",
+  pending: "text-warning", failed: "text-destructive", manual: "text-warning",
+};
+
+function nodesSummary(kinds: Kind[]): string {
+  const count = (k: Kind) => kinds.filter((v) => v === k).length;
+  if (kinds.every((k) => k === "ok")) return `${kinds.length} 台都是最新`;
+  const parts: [Kind, string][] = [["failed", "更新失败"], ["manual", "要手动更新"], ["pending", "正在等更新"], ["outdated", "有新版"], ["unknown", "版本未知"]];
+  return parts.filter(([k]) => count(k)).map(([k, text]) => `${count(k)} 台${text}`).join("，");
+}
 
 export function UpdateCard() {
   const request = useCallback((signal: AbortSignal) => api<UpdateInfo>("/api/system/update", { signal }), []);
   const { data, error, reload } = usePolling(request, 5000);
   const [busy, setBusy] = useState<string | null>(null);
-  // 发起主控升级时记下旧版本：轮询到版本变化即视为升级完成
+  // 发起更新时记下旧版本：刷新到版本变化即视为完成
   const [upgradingFrom, setUpgradingFrom] = useState<string | null>(null);
 
   useEffect(() => {
     if (!upgradingFrom || !data) return;
     if (data.current !== upgradingFrom) {
-      toast.success(`主控已升级到 ${data.current}`);
+      toast.success(`面板已更新到 ${data.current}`);
       setUpgradingFrom(null);
     } else if (data.status.phase === "failed") {
-      toast.error(`升级失败：${data.status.message}`);
+      toast.error("更新失败，原因见「版本更新」");
       setUpgradingFrom(null);
     }
   }, [data, upgradingFrom]);
 
   if (!data) {
-    return <Card className="mb-4 p-5 text-[13px] text-muted-foreground">{error ? `读取版本信息失败：${error}` : "正在读取版本信息…"}</Card>;
+    return <Card className="p-5 text-[13px] text-muted-foreground">{error ? `读取版本信息失败：${error}，稍后自动重试` : "正在读取版本信息…"}</Card>;
   }
 
   const latest = data.latest;
   const working = upgradingFrom !== null || data.status.phase === "downloading" || data.status.phase === "restarting";
   const upgradable = data.nodes.filter((n) => n.outdated && n.supported && !n.upgrade_to);
+  const kinds = data.nodes.map((n) => nodeKind(n, !!latest));
+  const failed = kinds.includes("failed"), manual = kinds.includes("manual");
+  const docker = /Docker/i.test(data.self_update_reason);
 
   const check = async () => {
     setBusy("check");
     try {
       const next = await api<UpdateInfo>("/api/system/update?refresh=1");
-      if (next.check_error) toast.error(`检查更新失败：${next.check_error}`);
-      else toast.success(next.has_update ? `发现新版本 ${next.latest?.tag}` : "当前已是最新版本");
+      if (next.check_error) toast.error("没查到新版，原因见「版本更新」");
+      else toast.success(next.has_update ? `有新版 ${next.latest?.tag}` : "已是最新");
       reload();
     } catch (e) { toast.error(errMsg(e)); } finally { setBusy(null); }
   };
@@ -59,9 +84,9 @@ export function UpdateCard() {
   const upgradeMaster = async () => {
     if (!latest) return;
     if (!(await confirm({
-      title: `升级主控到 ${latest.tag}？`,
-      description: "将从 GitHub 发布页下载并校验新版本，替换面板程序后自动重启，页面会短暂不可用。\n本机转发实例不受影响；被控节点需要在下方单独升级。",
-      confirmText: "升级并重启",
+      title: `更新到 ${latest.tag}？`,
+      description: "面板会重启，这个页面会断一会儿，然后自动恢复。面板这台机器上的转发不会断。\n中转机默认会自动跟着更新，转发也不断；只有没装 systemd 的中转机（如 Alpine）会断几秒。",
+      confirmText: "更新",
     }))) return;
     setBusy("master");
     try {
@@ -71,109 +96,117 @@ export function UpdateCard() {
     } catch (e) { toast.error(errMsg(e)); } finally { setBusy(null); }
   };
 
-  const upgradeNodes = async (body: { ids?: number[]; all?: boolean; cancel?: boolean }, key: string) => {
-    if (!body.cancel && body.all && !(await confirm({
-      title: `升级 ${upgradable.length} 个节点到 ${latest?.tag}？`,
-      description: "节点会在下次轮询时自行下载并校验新版本，然后重启代理。systemd 节点的转发不中断；无 systemd 的直跑节点会短暂重启转发实例。",
-      confirmText: "升级节点",
+  const upgradeNodes = async (body: { ids?: number[]; all?: boolean; cancel?: boolean }, key: string, title = "") => {
+    if (!body.cancel && !(await confirm({
+      title,
+      description: "转发一般不会断；只有没装 systemd 的中转机（如 Alpine）会断几秒。",
+      confirmText: "更新",
     }))) return;
     setBusy(key);
     try {
       const r = await api<{ queued: number; skipped: number }>("/api/nodes/upgrade", { body });
-      if (body.cancel) toast.success("已取消");
-      else if (r.queued) toast.success(`已通知 ${r.queued} 个节点升级${r.skipped ? `，跳过 ${r.skipped} 个` : ""}`);
-      else toast.message("没有需要升级的节点");
+      if (body.cancel) toast.success("已取消", { description: "版本比面板低的中转机，默认还会自动更新。" });
+      else if (r.queued) toast.success(`已通知 ${r.queued} 台中转机更新${r.skipped ? `，跳过 ${r.skipped} 台` : ""}`);
+      else toast.message("没有需要更新的中转机");
       reload();
     } catch (e) { toast.error(errMsg(e)); } finally { setBusy(null); }
   };
 
-  const tone = data.has_update ? "bg-primary" : latest ? "bg-success" : "bg-muted-foreground/40";
+  const title = working ? `正在更新${data.status.target ? `到 ${data.status.target}` : ""}`
+    : data.has_update && latest ? `有新版 ${latest.tag}`
+    : latest && !data.check_error ? `已是最新 ${data.current}`
+    : `当前版本 ${data.current}`;
+  const Icon = working ? Loader2 : data.has_update ? ArrowUpCircle : CheckCircle2;
 
   return (
-    <Card className={cn("relative mb-4 overflow-hidden", data.has_update && "border-primary/30")}>
-      <div className={cn("absolute inset-y-0 left-0 w-1", tone)} />
-      <div className="flex flex-wrap items-center gap-5 p-5 pl-6">
-        <div className={cn("grid h-12 w-12 shrink-0 place-items-center rounded-xl", data.has_update ? "bg-primary/10 text-primary" : latest ? "bg-success/10 text-success" : "bg-muted text-muted-foreground")}>
-          <ArrowUpCircle className="h-6 w-6" />
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-base font-semibold">版本与升级</span>
-            <Badge variant="secondary" className="font-mono">{data.current}</Badge>
-            {data.has_update && latest ? <Badge>新版本 {latest.tag}</Badge>
-              : latest ? <Badge variant="success">已是最新</Badge>
-              : <Badge variant="warning">未获取到发布信息</Badge>}
+    <Card>
+      <div className="space-y-4 p-5">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
+          <Icon className={cn("hidden h-5 w-5 shrink-0 sm:block", working ? "block animate-spin text-primary" : data.has_update ? "text-primary" : latest && !data.check_error ? "text-success" : "text-muted-foreground")} />
+          <div className="min-w-0 flex-1">
+            <h2 className="text-[13px] text-muted-foreground">版本更新</h2>
+            <p className="mt-0.5 text-[15px] font-semibold">{title}</p>
+            {working
+              ? <p className="mt-1 text-[13px] text-muted-foreground">{error ? "面板正在重启，页面会自动恢复。" : "下载完会自动重启面板，页面会断一会儿。"}</p>
+              : data.has_update && <p className="mt-1 text-[13px] text-muted-foreground">当前 {data.current}</p>}
           </div>
-          <p className="mt-1 text-[13px] text-muted-foreground">
-            {working ? (error ? "主控正在重启，稍候自动恢复…" : data.status.message || "正在升级…")
-              : data.check_error ? `检查更新失败：${data.check_error}`
-              : data.has_update ? "从 GitHub 发布页下载，按发布内的 SHA256 清单校验后替换并重启。"
-              : `发布来源 ${data.repo}${data.checked_at ? ` · ${fmtRelative(data.checked_at)}检查` : ""}`}
-            {latest && !working && (
-              <a href={latest.url} target="_blank" rel="noreferrer" className="ml-2 inline-flex items-center gap-1 text-primary hover:underline">
-                发布说明<ExternalLink className="h-3 w-3" />
-              </a>
-            )}
-          </p>
-          {data.has_update && !data.self_update && <p className="mt-1 text-[13px] text-warning">主控无法在线升级：{data.self_update_reason}</p>}
-          {data.status.phase === "failed" && !working && <p className="mt-1 text-[13px] text-destructive">上次升级失败：{data.status.message}</p>}
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" disabled={busy !== null || working} onClick={check}>
-            {busy === "check" ? <Loader2 className="animate-spin" /> : <RefreshCw />}检查更新
-          </Button>
-          {data.has_update && (
-            <Button disabled={!data.self_update || busy !== null || working} onClick={upgradeMaster}>
-              {working || busy === "master" ? <Loader2 className="animate-spin" /> : <ArrowUpCircle />}升级主控
+          {!working && <div className="flex items-center gap-2">
+            <Button size="sm" variant={data.has_update ? "ghost" : "outline"} disabled={busy !== null} onClick={check}>
+              {busy === "check" ? <Loader2 className="animate-spin" /> : <RefreshCw />}检查更新
             </Button>
-          )}
-        </div>
-      </div>
-
-      {data.has_update && latest?.notes && (
-        <details className="border-t px-6 py-3 text-[13px]">
-          <summary className="cursor-pointer select-none text-muted-foreground">{latest.tag} 更新内容</summary>
-          <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-words font-sans leading-relaxed">{latest.notes}</pre>
-        </details>
-      )}
-
-      {data.nodes.length > 0 && (
-        <div className="border-t px-6 py-4">
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-            <span className="flex items-center gap-2 text-[13px] font-medium"><Server className="h-4 w-4 text-muted-foreground" />被控节点</span>
-            {upgradable.length > 0 && (
-              <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => upgradeNodes({ all: true }, "all")}>
-                {busy === "all" ? <Loader2 className="animate-spin" /> : <ArrowUpCircle />}升级全部（{upgradable.length}）
+            {data.has_update && data.self_update && (
+              <Button disabled={busy !== null} onClick={upgradeMaster}>
+                {busy === "master" && <Loader2 className="animate-spin" />}更新
               </Button>
             )}
+          </div>}
+        </div>
+
+        {data.check_error && !working && <p role="alert" className="break-words text-[13px] text-warning">没查到新版：{data.check_error}。确认面板这台机器能访问 GitHub，再点「检查更新」。</p>}
+        {data.status.phase === "failed" && !working && <p role="alert" className="break-words text-[13px] text-destructive">上次更新失败：{data.status.message}{data.has_update && data.self_update && "。可以再点一次「更新」。"}</p>}
+        {data.has_update && !data.self_update && (
+          <div className="space-y-2 text-[13px]">
+            <p className="text-warning">不能在这里更新：{data.self_update_reason}</p>
+            {docker && <CodeBlock code="docker compose pull && docker compose up -d" />}
           </div>
-          <ul className="divide-y">
-            {data.nodes.map((n) => {
-              const st = nodeState(n);
-              return (
-                <li key={n.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-[13px]">
+        )}
+
+        {latest && (
+          <details className="text-[13px]">
+            <summary className="w-fit cursor-pointer select-none text-muted-foreground hover:text-foreground">{latest.tag} 更新内容</summary>
+            <div className="mt-2 rounded-lg bg-muted/40 p-4">
+              {latest.notes && <pre className="mb-3 max-h-56 overflow-auto whitespace-pre-wrap break-words font-sans leading-relaxed">{latest.notes}</pre>}
+              <p className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                <a href={latest.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-primary hover:underline">在 GitHub 查看<ExternalLink className="h-3 w-3" /></a>
+                <span className="break-all">来自 {data.repo}</span>
+                {data.checked_at && <span>{fmtRelative(data.checked_at)}检查</span>}
+              </p>
+            </div>
+          </details>
+        )}
+
+        {data.nodes.length > 0 && (
+          <Advanced title="中转机版本" icon={Server} forceOpen={failed || manual} defaultOpen={failed || manual}
+            summary={<span className={failed ? "text-destructive" : manual ? "text-warning" : undefined}>{nodesSummary(kinds)}</span>}>
+            {(failed || manual || upgradable.length > 0) && (
+              <div className="mb-2 flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0 flex-1 basis-60 space-y-1 text-[13px] text-muted-foreground">
+                  {failed && <p>失败的约 10 分钟后自动重试。一直不行，就到<a href="#/nodes" className="text-primary hover:underline">「中转机」</a>复制安装命令，在那台机器上重新运行。</p>}
+                  {manual && <p>要手动更新的，到<a href="#/nodes" className="text-primary hover:underline">「中转机」</a>复制安装命令，在那台机器上重新运行一次。</p>}
+                  {!failed && !manual && <p>{data.has_update ? "面板更新后，中转机默认会自动跟着更新。" : "中转机默认会自动更新到面板的版本。"}</p>}
+                </div>
+                {upgradable.length > 0 && (
+                  <Button size="sm" variant="outline" disabled={busy !== null || working} onClick={() => upgradeNodes({ all: true }, "all", `更新 ${upgradable.length} 台中转机到 ${latest?.tag}？`)}>
+                    {busy === "all" && <Loader2 className="animate-spin" />}全部更新（{upgradable.length}）
+                  </Button>
+                )}
+              </div>
+            )}
+            <ul className="divide-y">
+              {data.nodes.map((n, i) => (
+                <li key={n.id} className="flex min-h-11 flex-wrap items-center gap-x-3 gap-y-1 py-2 text-[13px]">
                   <div className="flex min-w-0 flex-1 items-center gap-3 sm:max-w-[45%] sm:flex-none">
                     <StatusDot tone={n.online ? "success" : "secondary"} />
                     <span className="min-w-0 truncate font-medium">{n.name}</span>
-                    <span className="font-mono text-xs text-muted-foreground">{n.version || "-"}</span>
+                    <span className="text-xs text-muted-foreground">{n.version || "-"}{!n.online && "，离线"}</span>
                   </div>
                   {/* 窄屏下状态文字单独占一行，避免被名称和按钮挤成竖排 */}
-                  <span className={cn("order-last min-w-0 basis-full break-words pl-5 sm:order-none sm:basis-0 sm:flex-1 sm:pl-0", stateClass[st.tone])}>{st.text}</span>
+                  <span className={cn("order-last min-w-0 basis-full break-words pl-5 sm:order-none sm:flex-1 sm:basis-0 sm:pl-0", kindClass[kinds[i]])}>{nodeText(n, kinds[i])}</span>
                   {n.upgrade_to ? (
-                    <Button size="xs" variant="ghost" disabled={busy !== null} onClick={() => upgradeNodes({ ids: [n.id], cancel: true }, `n${n.id}`)}>
+                    <Button size="xs" variant="ghost" aria-label={`取消更新 ${n.name}`} disabled={busy !== null} onClick={() => upgradeNodes({ ids: [n.id], cancel: true }, `n${n.id}`)}>
                       {busy === `n${n.id}` ? <Loader2 className="animate-spin" /> : <X />}取消
                     </Button>
                   ) : n.outdated && n.supported ? (
-                    <Button size="xs" variant="outline" disabled={busy !== null} onClick={() => upgradeNodes({ ids: [n.id] }, `n${n.id}`)}>
-                      {busy === `n${n.id}` ? <Loader2 className="animate-spin" /> : <ArrowUpCircle />}升级
+                    <Button size="xs" variant="outline" aria-label={`更新 ${n.name}`} disabled={busy !== null || working} onClick={() => upgradeNodes({ ids: [n.id] }, `n${n.id}`, `更新「${n.name}」到 ${latest?.tag}？`)}>
+                      {busy === `n${n.id}` && <Loader2 className="animate-spin" />}更新
                     </Button>
                   ) : null}
                 </li>
-              );
-            })}
-          </ul>
-        </div>
-      )}
+              ))}
+            </ul>
+          </Advanced>
+        )}
+      </div>
     </Card>
   );
 }
