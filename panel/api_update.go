@@ -169,3 +169,26 @@ func (a *API) handleNodesUpgrade(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"queued": queued, "skipped": skipped, "target": target})
 }
+
+// autoUpgradeNode 在节点上报时检查版本：低于主控当前版本、且支持远程升级的节点，
+// 自动下发升级到主控当前版本的指令。目标始终是主控自身版本，所以不需要访问 GitHub，
+// 节点也不会被升到主控没有验证过的版本；下载失败由节点按退避自行重试。
+// 已有待执行的升级（管理员手动下发的更高版本）时不覆盖。
+func (a *API) autoUpgradeNode(node *Node, panelVersion string) {
+	if !a.autoNodeUpgrade || a.updater == nil || node == nil || node.Deleting {
+		return
+	}
+	got, ok := versionFromBanner(panelVersion)
+	if !ok || nodeRemoteUpgradeSince.newerThan(got) || !a.updater.current.newerThan(got) {
+		return
+	}
+	if cur := a.store.GetNode(node.ID); cur == nil || cur.UpgradeTo != "" {
+		return
+	}
+	target := a.updater.current.tag()
+	if err := a.store.SetNodeUpgrade(node.ID, target); err != nil {
+		logUpdate("自动下发节点 %s 升级失败: %v", node.Name, err)
+		return
+	}
+	logUpdate("节点 %s 版本 %s 低于主控，自动下发升级到 %s", node.Name, got.tag(), target)
+}

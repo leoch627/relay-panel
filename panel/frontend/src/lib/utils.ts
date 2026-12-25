@@ -16,13 +16,6 @@ export function fmtBytes(b?: number | null): string {
   return `${n < 10 ? n.toFixed(2) : n < 100 ? n.toFixed(1) : n.toFixed(0)} ${UNITS[i]}`;
 }
 
-export function fmtRate(kbps?: number | null): string {
-  const n = Number(kbps || 0);
-  if (n >= 1024 * 1024) return `${(n / 1048576).toFixed(1)} GB/s`;
-  if (n >= 1024) return `${(n / 1024).toFixed(1)} MB/s`;
-  return `${n} KB/s`;
-}
-
 export function fmtNumber(n?: number | null): string {
   return Number(n || 0).toLocaleString("zh-CN");
 }

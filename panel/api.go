@@ -30,6 +30,10 @@ type API struct {
 	traffic *TrafficCollector
 	prober  *Prober
 	updater *Updater
+	alerter *Alerter
+	clients *ClientStore
+	// autoNodeUpgrade：节点上报的版本低于主控时，自动下发升级到主控当前版本（PANEL_NODE_AUTO_UPGRADE=0 关闭）
+	autoNodeUpgrade bool
 }
 
 func (a *API) tlsFingerprint() string {
@@ -191,6 +195,8 @@ type ruleDTO struct {
 	TrafficQuotaBytes int64          `json:"traffic_quota_bytes"` //流量配额字节，0不限
 	ProxyProtocol     int            `json:"proxy_protocol"`      //PROXY protocol：0关闭 1=v1 2=v2
 	TunnelExitID      int64          `json:"tunnel_exit_id"`      //TLS 隧道出口节点，0 直连
+	NodeIDs           []int64        `json:"node_ids,omitempty"`  //多节点：给出时按规则组在这些节点上各跑一份
+	Group             string         `json:"group,omitempty"`     //仅导入导出使用
 }
 
 // validateRule 校验失败时直接写出错误响应并返回 nil。
@@ -468,6 +474,12 @@ func (a *API) handleRuleCreate(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, 400, "请求格式错误")
 		return
 	}
+	if ids := normalizeNodeIDs(req.NodeIDs); len(ids) > 1 {
+		a.createRuleGroup(w, u, &req, ids)
+		return
+	} else if len(ids) == 1 {
+		req.NodeID = ids[0]
+	}
 	if a.store.GetRule(req.Tag) != nil {
 		errJSON(w, 409, "标签已存在: "+req.Tag)
 		return
@@ -512,12 +524,30 @@ func (a *API) handleRuleUpdate(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, 400, "标签不可修改（删除后重建）")
 		return
 	}
+	if req.NodeIDs != nil {
+		ids := normalizeNodeIDs(req.NodeIDs)
+		if old.Group != "" || len(ids) != 1 {
+			a.updateRuleGroup(w, u, old, &req, ids)
+			return
+		}
+		req.NodeID = ids[0] //未分组且只选一台：等同于普通编辑（可迁移节点）
+	}
 	rule := a.validateRule(w, &req, tag)
 	if rule == nil {
 		return
 	}
 	rule.OwnerID = old.OwnerID
 	rule.DesiredState = old.DesiredState
+	rule.Group = old.Group
+	// 只改备注：不推进版本，实例不重启
+	if old.NodeID == rule.NodeID && old.Remark != rule.Remark && sameRuleConfig(old, rule) && a.sd.LocalApplied(old) {
+		if err := a.store.SetRuleMeta(tag, old.Group, old.Group, rule.Remark); err != nil {
+			errJSON(w, 500, "保存失败: "+err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"rule": a.store.GetRule(tag)})
+		return
+	}
 	// Stop the old local instance before publishing the remote assignment.
 	if old.NodeID == 0 && rule.NodeID != 0 {
 		if err := a.sd.DeleteUnit(rule.Tag); err != nil {
@@ -615,12 +645,33 @@ func (a *API) handleRuleDelete(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, 403, "只能删除自己的转发")
 		return
 	}
-	if _, err := a.deleteRule(old); err != nil {
-		errJSON(w, 500, err.Error())
-		return
+	targets := []*Rule{old}
+	if r.URL.Query().Get("group") == "1" {
+		targets = a.groupMembers(old)
+		for _, m := range targets {
+			if !u.IsAdmin && m.OwnerID != u.ID {
+				errJSON(w, 403, "只能删除自己的转发")
+				return
+			}
+		}
 	}
-	if old.NodeID == 0 {
+	reload := false
+	var firstErr error
+	for _, m := range targets {
+		deleted, err := a.deleteRule(m)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if deleted && m.NodeID == 0 {
+			reload = true
+		}
+	}
+	if reload {
 		a.sd.DaemonReload()
+	}
+	if firstErr != nil {
+		errJSON(w, 500, firstErr.Error())
+		return
 	}
 	writeJSON(w, 200, map[string]string{"ok": "1"})
 }
@@ -903,6 +954,9 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/system/tuning", a.handleApplyTuning)
 	mux.HandleFunc("GET /api/system/update", a.handleUpdateStatus)
 	mux.HandleFunc("POST /api/system/update", a.handleUpdateApply)
+	mux.HandleFunc("GET /api/system/alerts", a.handleAlertsGet)
+	mux.HandleFunc("PUT /api/system/alerts", a.handleAlertsUpdate)
+	mux.HandleFunc("POST /api/system/alerts/test", a.handleAlertsTest)
 	mux.HandleFunc("GET /api/tls", a.handleTLSInfo)
 	mux.HandleFunc("GET /api/traffic", a.handleTraffic)
 	// 节点（主从）
@@ -911,6 +965,8 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/nodes/{id}", a.handleNodeUpdate)
 	mux.HandleFunc("DELETE /api/nodes/{id}", a.handleNodeDelete)
 	mux.HandleFunc("POST /api/nodes/{id}/key", a.handleNodeRegenKey)
+	mux.HandleFunc("GET /api/nodes/install", a.handleNodeInstallInfo)
+	mux.HandleFunc("GET /install/client/{arch}", a.handleClientDownload)
 	mux.HandleFunc("POST /api/nodes/upgrade", a.handleNodesUpgrade)
 	// 被控机专用（Bearer 节点密钥）
 	mux.HandleFunc("POST /api/node/pull", a.handleNodePull)

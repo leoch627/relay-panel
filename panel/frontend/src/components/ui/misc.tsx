@@ -10,7 +10,7 @@ export function Meter({ value, className, tone }: { value: number; className?: s
   const v = Math.min(100, Math.max(0, value));
   const color = tone === "primary" ? "bg-primary" : v >= 100 ? "bg-destructive" : v >= 80 ? "bg-warning" : "bg-primary";
   return (
-    <div className={cn("h-1.5 w-full overflow-hidden rounded-full bg-muted", className)}>
+    <div className={cn("h-1 w-full overflow-hidden rounded-full bg-muted", className)}>
       <div className={cn("h-full rounded-full transition-[width] duration-500", color)} style={{ width: `${v}%` }} />
     </div>
   );

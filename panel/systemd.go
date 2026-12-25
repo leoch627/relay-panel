@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -62,7 +64,9 @@ WantedBy=multi-user.target
 func serviceTemplateFor(p Paths) string {
 	bin := strings.NewReplacer("%", "%%", "$", "$$").Replace(p.TCPPoolBin)
 	s := strings.Replace(serviceTemplate, "ExecStart=/root/tcp_pool", "ExecStart="+strconv.Quote(bin), 1)
-	return strings.Replace(s, "EnvironmentFile=/etc/tcp_pool/%i.conf", "EnvironmentFile="+strconv.Quote(filepath.Join(strings.ReplaceAll(p.ConfDir, "%", "%%"), "%i.conf")), 1)
+	// EnvironmentFile= 不做引号解析：带引号的路径会被 systemd 当作非绝对路径整行忽略，
+	// 实例拿不到任何配置（tcp_pool 报 LOCAL_IP not set）。路径按原样写，只转义 %。
+	return strings.Replace(s, "EnvironmentFile=/etc/tcp_pool/%i.conf", "EnvironmentFile="+filepath.Join(strings.ReplaceAll(p.ConfDir, "%", "%%"), "%i.conf"), 1)
 }
 
 // EnvFileContent 生成 systemd EnvironmentFile 内容，键与底层 tcp_pool.c 一致。
@@ -181,6 +185,22 @@ func (m *SystemdManager) WriteRuleFiles(rules []*Rule, changed *Rule) error {
 	return writeFileAtomic(m.relaysConf, m.mirror(localRules(rules)), 0o644)
 }
 
+// LocalApplied 判断本机规则的 env 文件是否已是当前配置、实例状态是否符合期望，
+// 用于规则组编辑时跳过真正已生效的成员（之前保存后应用失败的仍会重试）。
+func (m *SystemdManager) LocalApplied(r *Rule) bool {
+	if r.NodeID != 0 || m.run.DryRun {
+		return true
+	}
+	b, err := os.ReadFile(m.confDir + "/" + r.Tag + ".conf")
+	if err != nil || string(b) != m.EnvFileContent(r) {
+		return false
+	}
+	if r.DesiredState == "stopped" || r.OverQuota {
+		return true
+	}
+	return m.Status(r.Tag).Active == "active"
+}
+
 // SyncAll 全量重写所有本机 env 文件与镜像（面板启动/规则删除后调用）。
 func (m *SystemdManager) SyncAll(rules []*Rule) error {
 	if m.run.DryRun {
@@ -292,4 +312,22 @@ func (m *SystemdManager) Logs(tag string, lines int) (string, error) {
 
 func (m *SystemdManager) DaemonReload() {
 	_, _, _ = m.run.Run("systemctl", "daemon-reload")
+}
+
+// ensureServiceTemplate 写入 tcp-pool@ 模板；内容有变化时执行 daemon-reload，
+// 否则 systemd 仍按内存里的旧定义启动实例（例如 v1.3.0 带引号的 EnvironmentFile
+// 导致实例读不到配置），正在自动重启的实例在下一次重启时用上新定义。
+func ensureServiceTemplate(run *Runner, path string, p Paths) bool {
+	want := []byte(serviceTemplateFor(p))
+	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, want) {
+		return false
+	}
+	if err := writeFileAtomic(path, want, 0o644); err != nil {
+		log.Printf("写入 %s 失败: %v", path, err)
+		return false
+	}
+	if _, _, err := run.Run("systemctl", "daemon-reload"); err != nil {
+		log.Printf("systemctl daemon-reload 失败: %v", err)
+	}
+	return true
 }

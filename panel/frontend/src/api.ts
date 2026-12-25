@@ -13,6 +13,8 @@ export interface Rule {
   /** TLS 隧道出口节点 ID，0 或缺省表示直连落地 */
   tunnel_exit_id?: number;
   tunnel_local_port?: number;
+  /** 规则组：同组规则是同一份转发配置在多台节点上的实例，编辑时一起同步 */
+  group?: string;
   /** 隧道展示信息：出口节点名与中转端隧道客户端状态（active / inactive / waiting / unknown） */
   tunnel?: { exit_name: string; active: string } | null;
   status: UnitStatus; stats: RuleStats; probe?: ProbeResult | null; owner: string; node_name: string; my_rule: boolean;
@@ -48,6 +50,13 @@ export interface UpdateInfo {
   self_update: boolean; self_update_reason: string;
   status: { phase: "idle" | "downloading" | "restarting" | "failed"; message: string; target: string };
   nodes: UpdateNode[];
+}
+
+/** Telegram 通知设置；Token 只写不读，token_hint 仅含公开的机器人 ID */
+export interface AlertSettings {
+  enabled: boolean; token_set: boolean; token_hint: string; chat_id: string; api_base: string;
+  node: boolean; probe: boolean; quota: boolean; down: boolean;
+  node_minutes: number; rule_minutes: number; last_ok: string; last_error: string;
 }
 
 let onUnauthorized: (() => void) | null = null;

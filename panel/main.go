@@ -191,7 +191,7 @@ func main() {
 		}
 		if !*dryRun {
 			if !direct {
-				_ = writeFileAtomic("/etc/systemd/system/tcp-pool@.service", []byte(serviceTemplateFor(paths)), 0o644)
+				ensureServiceTemplate(run, "/etc/systemd/system/tcp-pool@.service", paths)
 			}
 			_ = os.MkdirAll(paths.ConfDir, 0o755)
 			_ = os.MkdirAll(filepath.Dir("/etc/relay-panel/slave-state.json"), 0o700)
@@ -262,7 +262,7 @@ func main() {
 
 	if !*dryRun {
 		// 确保 systemd 模板存在（与原版安装脚本相同路径）
-		_ = writeFileAtomic("/etc/systemd/system/tcp-pool@.service", []byte(serviceTemplateFor(paths)), 0o644)
+		ensureServiceTemplate(run, "/etc/systemd/system/tcp-pool@.service", paths)
 		_ = os.MkdirAll(paths.ConfDir, 0o755)
 		if err := sd.SyncAll(store.ListRules(0, true)); err != nil {
 			log.Printf("启动同步配置失败: %v", err)
@@ -295,7 +295,8 @@ func main() {
 		log.Printf("TLS 未启用（PANEL_TLS=0），节点通信为明文 HTTP")
 	}
 
-	api := &API{store: store, sd: sd, tuner: tuner, run: run, tls: tlsCfg, updater: NewUpdater(*dryRun, false)}
+	api := &API{store: store, sd: sd, tuner: tuner, run: run, tls: tlsCfg, updater: NewUpdater(*dryRun, false),
+		autoNodeUpgrade: !*dryRun && os.Getenv("PANEL_NODE_AUTO_UPGRADE") != "0"}
 	// 流量采样器（主控汇总本机 + 各节点上报的计数差量）
 	sampleInterval := 60 * time.Second
 	if v := os.Getenv("PANEL_SAMPLE_INTERVAL"); v != "" {
@@ -306,6 +307,17 @@ func main() {
 	api.traffic = StartTrafficCollector(store, filepath.Dir(paths.StateFile), sampleInterval)
 	// 定期测活（主控侧，60s 周期；远端规则另有节点侧探测）
 	api.prober = StartProber(store, *dryRun, 60*time.Second)
+	// Telegram 告警（填好 Token 和 Chat ID 后才工作）
+	api.alerter = NewAlerter(store, filepath.Join(filepath.Dir(paths.StateFile), "alerts.json"))
+	api.alerter.localProbe = api.prober.Get
+	if !*dryRun {
+		api.alerter.localStatus = sd.Status
+	}
+	go api.alerter.Run()
+	api.clients = NewClientStore(api.updater, filepath.Join(filepath.Dir(paths.StateFile), "clients"))
+	if !*dryRun {
+		go api.clients.Warm()
+	}
 	mux := http.NewServeMux()
 	api.Register(mux)
 

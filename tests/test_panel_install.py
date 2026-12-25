@@ -14,6 +14,10 @@ SOURCE = INSTALLER.read_text()
 HELPERS = "\n".join(
     re.search(rf"(?ms)^{name}\(\) \{{\n.*?^\}}\n", SOURCE).group(0)
     for name in (
+        "gh_country",
+        "gh_routes",
+        "gh_clone",
+        "gh_asset_sha256",
         "tcp_pool_has_features",
         "install_binary_atomic",
         "snapshot_running_tcp_pool_units",
@@ -196,6 +200,33 @@ install_tcp_pool
 tcp_pool_has_features "$TCPPool_BIN"
 ''')
 
+    def test_panel_serves_the_same_installer(self):
+        copy = INSTALLER.parent / "panel/frontend/public/install/panel_install.sh"
+        self.assertEqual(copy.read_text(), SOURCE, "cp panel_install.sh panel/frontend/public/install/")
+
+    def test_client_from_master(self):
+        fn = re.search(r"(?ms)^    install_client_from_master\(\) \{\n.*?^    \}\n", SOURCE).group(0)
+        self.run_helpers(fn + r'''
+PANEL_BIN="$TEST_DIR/bin"; PANEL_MASTER_URL=https://m.example/; PANEL_TLS_FP=""
+printf '#!/bin/sh\necho "relay-panel v9.9.9"\n' > "$TEST_DIR/good"
+curl() { echo "$*" >> "$TEST_DIR/args"; [ "${DOWN:-0}" = 0 ] || return 7; while [ "$1" != -o ]; do shift; done; cp "$TEST_DIR/good" "$2"; }
+SUM="$(sha256sum "$TEST_DIR/good" | awk '{print $1}')"
+! install_client_from_master
+[ ! -e "$TEST_DIR/args" ]
+PANEL_CLIENT_SHA256="amd64=$SUM,arm64=$(printf '%064d' 0)"
+install_client_from_master
+[ -x "$PANEL_BIN" ]
+grep -q 'https://m.example/install/client/amd64$' "$TEST_DIR/args"
+! grep -q -- ' -k ' "$TEST_DIR/args"
+rm "$PANEL_BIN"
+PANEL_TLS_FP=ab; install_client_from_master; grep -q -- ' -k ' "$TEST_DIR/args"
+rm "$PANEL_BIN"
+ARCH=arm64; ! install_client_from_master
+[ ! -e "$PANEL_BIN" ]
+ARCH=amd64; DOWN=1; ! install_client_from_master
+[ ! -e "$PANEL_BIN" ]
+''')
+
     def test_refresh_relay_parser_updates_installed_cli_only(self):
         self.run_helpers(rf'''
 cp "{INSTALLER.parent / 'install.sh'}" "$SRC_DIR/install.sh"
@@ -220,6 +251,95 @@ shopt -s nullglob
 leftovers=("$RELAY_PARSER".install.*)
 [ "${{#leftovers[@]}}" = 0 ]
 ''')
+
+
+# install_client_prebuilt 定义在 if 分支内（缩进 4 格）
+CLIENT = re.search(r"(?ms)^    install_client_prebuilt\(\) \{\n.*?^    \}\n", SOURCE).group(0)
+MIRROR_PRELUDE = r"""
+GH_MIRRORS=(https://gh-proxy.com/ https://ghproxy.net/)
+GH_ROUTES=()
+GH_COUNTRY=""
+unset GH_PROXY PANEL_CLIENT_URL
+PANEL_REPO=owner/repo
+PANEL_BIN="$TEST_DIR/relay-panel"
+LOC=CN; API=1; DIRECT=0; MIRROR_BODY='echo "relay-panel v9.9.9"'
+GOOD="$(printf '#!/bin/sh\necho "relay-panel v9.9.9"\n' | sha256sum | awk '{print $1}')"
+SHA_A=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+curl() {
+    local out="" url="" a
+    for a in "$@"; do case "$a" in https://*) url="$a" ;; esac; done
+    while [ $# -gt 0 ]; do [ "$1" != -o ] || out="$2"; shift; done
+    printf '%s\n' "$url" >> "$TEST_DIR/urls"
+    case "$url" in
+        */cdn-cgi/trace) [ -n "$LOC" ] || return 28; printf 'ip=1.1.1.1\nloc=%s\n' "$LOC" ;;
+        https://ipinfo.io/*) return 28 ;;
+        https://api.github.com/*/commits/*) [ "$API" = 1 ] || return 28; printf '%s' "$SHA_A" ;;
+        https://api.github.com/*) [ "$API" = 1 ] || return 28
+            printf '{\n "assets": [ {\n  "name": "other",\n  "digest": "sha256:%064d",\n },{\n  "name": "relay-panel-client-linux-amd64",\n  "digest": "sha256:%s",\n } ]\n}\n' 0 "$GOOD" ;;
+        https://gh*prox*/SHA256SUMS) echo checksum-from-mirror >> "$TEST_DIR/bad" ;;
+        https://gh-proxy.com/*|https://ghproxy.net/*) printf '#!/bin/sh\n%s\n' "$MIRROR_BODY" > "$out" ;;
+        *) [ "$DIRECT" = 1 ] || return 28
+            case "$url" in
+                */SHA256SUMS) printf '%s  relay-panel-client-linux-amd64\n' "$GOOD" ;;
+                *) printf '#!/bin/sh\necho "relay-panel v9.9.9"\n' > "$out" ;;
+            esac ;;
+    esac
+}
+git() {
+    local a url=""
+    case "$*" in *rev-parse*) cat "$SRC_DIR/head"; return ;; esac
+    for a in "$@"; do case "$a" in https://*) url="$a" ;; esac; done
+    printf '%s\n' "$url" >> "$TEST_DIR/clones"
+    case "$url" in https://gh-proxy.com/*|https://ghproxy.net/*) printf '%s' "$MIRROR_SHA" ;; *) [ "$DIRECT" = 1 ] || return 128; printf '%s' "$SHA_A" ;; esac > "$SRC_DIR/head"
+}
+"""
+
+
+class MirrorTests(unittest.TestCase):
+    def run_helpers(self, script):
+        PanelInstallTests.run_helpers(self, MIRROR_PRELUDE + CLIENT + script)
+
+    def test_routes(self):
+        self.run_helpers(r"""
+check() { GH_COUNTRY=""; GH_ROUTES=(); gh_routes; [ "${GH_ROUTES[*]}" = "$1" ] || { echo "got ${GH_ROUTES[*]}"; exit 1; }; }
+LOC=CN; check 'https://gh-proxy.com/ https://ghproxy.net/ direct'
+LOC=HK; check 'direct'
+LOC='';  check 'direct https://gh-proxy.com/ https://ghproxy.net/'
+LOC=CN; GH_PROXY=none; check 'direct'
+LOC=US; GH_PROXY=https://m.example; check 'https://m.example/ direct'
+""")
+
+    def test_client_via_mirror_is_checked_against_api(self):
+        self.run_helpers(r"""
+install_client_prebuilt
+[ -x "$PANEL_BIN" ]; [ ! -e "$TEST_DIR/bad" ]
+grep -q '^https://gh-proxy.com/.*client-linux-amd64$' "$TEST_DIR/urls"
+""")
+
+    def test_overseas_never_touches_mirror(self):
+        self.run_helpers(r"""
+LOC=US; DIRECT=1; install_client_prebuilt
+! grep -qE "gh-?proxy" "$TEST_DIR/urls"
+""")
+
+    def test_tampered_or_unverifiable_mirror_client_is_rejected(self):
+        self.run_helpers(r"""
+MIRROR_BODY='echo "relay-panel v9.9.9 evil"'
+! install_client_prebuilt; [ ! -e "$PANEL_BIN" ]
+MIRROR_BODY='echo "relay-panel v9.9.9"'; API=0
+! install_client_prebuilt; [ ! -e "$PANEL_BIN" ]
+MIRROR_BODY='echo "relay-panel v9.9.9 evil"'; API=1; DIRECT=1
+install_client_prebuilt; ! grep -q evil "$PANEL_BIN"
+""")
+
+    def test_clone_verifies_mirror_commit(self):
+        self.run_helpers(r"""
+MIRROR_SHA=$SHA_A; gh_clone owner/repo "$SRC_DIR"
+[ "$(cat "$TEST_DIR/clones")" = 'https://gh-proxy.com/https://github.com/owner/repo.git' ]
+MIRROR_SHA=bbbb; ! gh_clone owner/repo "$SRC_DIR"; [ ! -e "$SRC_DIR/head" ]
+DIRECT=1; gh_clone owner/repo "$SRC_DIR"; [ "$(cat "$SRC_DIR/head")" = "$SHA_A" ]
+DIRECT=0; API=0; gh_clone owner/repo "$SRC_DIR" 2>&1 | grep -q '无法核对'
+""")
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ export default function App() {
       <ConfirmHost />
       <Toaster
         theme={theme.resolved}
-        position="top-center"
+        position="bottom-right"
         toastOptions={{ classNames: { toast: "!rounded-lg !border-border !bg-popover !text-popover-foreground !shadow-lg", description: "!text-muted-foreground" } }}
       />
     </TooltipProvider>
