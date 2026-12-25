@@ -18,9 +18,9 @@ func TestDownloadPrefixes(t *testing.T) {
 		proxy, country string
 		want           []string
 	}{
-		{"", "CN", []string{githubMirror, ""}},
+		{"", "CN", []string{"https://gh-proxy.com/", "https://ghproxy.net/", ""}},
 		{"", "HK", []string{""}},
-		{"", "", []string{"", githubMirror}},
+		{"", "", []string{"", "https://gh-proxy.com/", "https://ghproxy.net/"}},
 		{"none", "CN", []string{""}},
 		{"https://m.example", "US", []string{"https://m.example/", ""}},
 		{"http://m.example", "US", []string{""}},

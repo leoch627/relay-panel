@@ -45,8 +45,10 @@ const (
 	updateTimeout     = 10 * time.Minute
 	updateTryTimeout  = 4 * time.Minute // 还有备用线路时，单条线路的下载上限
 	updateMetaTimeout = 45 * time.Second
-	githubMirror      = "https://ghfast.top/"
 )
+
+// 国内下载 GitHub 发行包时依次尝试的镜像
+var githubMirrors = []string{"https://gh-proxy.com/", "https://ghproxy.net/"}
 
 var (
 	countryRe    = regexp.MustCompile(`(?m)^(?:loc=)?([A-Z]{2})\s*$`)
@@ -308,9 +310,9 @@ func downloadPrefixes(proxy string, country func() string) []string {
 	}
 	switch country() {
 	case "CN":
-		return []string{githubMirror, ""}
+		return append(append([]string{}, githubMirrors...), "")
 	case "":
-		return []string{"", githubMirror}
+		return append([]string{""}, githubMirrors...)
 	default:
 		return []string{""}
 	}

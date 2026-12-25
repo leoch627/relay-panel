@@ -10,9 +10,10 @@
 # 被控节点模式环境变量（PANEL_SLAVE=1）：
 #   PANEL_MASTER_URL    主控面板地址，如 https://master-ip:8081
 #   PANEL_NODE_KEY      节点密钥（主控「节点管理」页生成）
+#   PANEL_CLIENT_SHA256 主控提供的单文件客户端校验值（amd64=…,arm64=…），有它就先从主控下载，不连 GitHub
 #   PANEL_TLS_FP        主控证书 SHA256 指纹（主控启用 TLS 时由节点管理页附带）
 # 通用环境变量：
-#   GH_PROXY            GitHub 镜像前缀；默认国内 IP 自动用 https://ghfast.top/，none 表示不用镜像
+#   GH_PROXY            GitHub 镜像前缀；默认国内 IP 自动用 https://gh-proxy.com/，none 表示不用镜像
 set -euo pipefail
 
 PANEL_REPO="${PANEL_REPO:-leoch627/relay-panel}"
@@ -80,7 +81,7 @@ echo "架构: linux-$ARCH"
 # ---------- GitHub 下载（国内 IP 自动走镜像） ----------
 # 国内：先镜像后直连；海外：只直连；查不到归属地：先直连后镜像。
 # GH_PROXY=https://前缀/ 指定镜像，GH_PROXY=none 关闭镜像。
-GH_MIRROR="https://ghfast.top/"
+GH_MIRRORS=(https://gh-proxy.com/ https://ghproxy.net/)   # 依次尝试
 GH_ROUTES=()
 GH_COUNTRY=""
 # 本机出口 IP 的国家代码，查不到时为 unknown
@@ -101,8 +102,8 @@ gh_routes() {
     esac
     gh_country
     case "$GH_COUNTRY" in
-        CN)      GH_ROUTES=("$GH_MIRROR" direct); echo "检测到国内 IP，GitHub 下载走镜像 $GH_MIRROR" >&2 ;;
-        unknown) GH_ROUTES=(direct "$GH_MIRROR") ;;
+        CN)      GH_ROUTES=("${GH_MIRRORS[@]}" direct); echo "检测到国内 IP，GitHub 下载走镜像 ${GH_MIRRORS[0]}" >&2 ;;
+        unknown) GH_ROUTES=(direct "${GH_MIRRORS[@]}") ;;
         *)       GH_ROUTES=(direct) ;;
     esac
 }
@@ -297,6 +298,27 @@ install_panel_bin() {
 if [ "$PANEL_SLAVE" = "1" ]; then
     # ---------- 被控端快路径：优先单文件客户端（免 gcc / 免编译） ----------
     # 单文件客户端：GitHub Releases 预编译（Go 静态 + 内嵌 musl tcp_pool，Alpine 可用）
+    # 主控直接提供客户端：校验值随安装命令给出，命令来自已登录的面板，因此自签证书时可以跳过证书校验
+    install_client_from_master() {
+        local sum tmp opts=()
+        sum="$(printf '%s' "${PANEL_CLIENT_SHA256:-}" | tr ',' '\n' | sed -n "s/^${ARCH}=//p")"
+        [[ "$sum" =~ ^[0-9a-f]{64}$ ]] && command -v curl >/dev/null 2>&1 || return 1
+        [ -z "$PANEL_TLS_FP" ] || opts=(-k)
+        echo "从主控下载单文件客户端: ${PANEL_MASTER_URL%/}/install/client/$ARCH"
+        tmp="$(mktemp "${PANEL_BIN}.download.XXXXXX")"
+        if ! curl -fsSL ${opts[@]+"${opts[@]}"} --connect-timeout 10 --speed-limit 1000 --speed-time 30 -o "$tmp" "${PANEL_MASTER_URL%/}/install/client/$ARCH"; then
+            echo "从主控下载失败，改用 GitHub。"
+        elif [ "$(sha256sum "$tmp" | awk '{print $1}')" != "$sum" ]; then
+            echo "主控下载的客户端 SHA256 校验失败，已丢弃，改用 GitHub。"
+        elif chmod +x "$tmp" && "$tmp" -version 2>/dev/null | grep -q '^relay-panel v[0-9]'; then
+            mv -f "$tmp" "$PANEL_BIN"
+            echo "单文件客户端就绪（由主控提供，未使用 GitHub）。"
+            return 0
+        fi
+        rm -f "$tmp"
+        return 1
+    }
+
     install_client_prebuilt() {
         local asset="relay-panel-client-linux-${ARCH}" route url tmp sum="" routes
         command -v curl >/dev/null 2>&1 || return 1
@@ -334,7 +356,7 @@ if [ "$PANEL_SLAVE" = "1" ]; then
         return 1
     }
 
-    if install_client_prebuilt; then
+    if install_client_from_master || install_client_prebuilt; then
         CLIENT_SINGLE_FILE=1
     else
         CLIENT_SINGLE_FILE=0
