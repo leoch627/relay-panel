@@ -229,10 +229,11 @@ test("switching protocol carries the matching port and switching back restores i
   assert.deepEqual(withProto(withProto(f, "tcp"), "both"), f);
 });
 
-test("tunnel forces TCP and turning it off restores UDP", () => {
+test("tunnel keeps the chosen protocols (UDP goes through the tunnel too)", () => {
   const f = { ...emptyRuleForm, target: "1.2.3.4:443", udp_port: "9443" };
   const on = withTunnel(withTunnel(f, ""), "3");
-  assert.equal(on.proto, "tcp");
+  assert.equal(on.proto, f.proto);
+  assert.equal(on.udp_port, "9443");
   assert.equal(on.tunnel_exit_id, "3");
   assert.deepEqual(withTunnel(on, "0"), f);
 });

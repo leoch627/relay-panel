@@ -16,6 +16,8 @@ import (
 
 const (
 	nodeFeatureTLSTunnel = "tls_tunnel"
+	// 隧道可以转发 UDP（relay 协议的 UDP over TCP，与 gost 兼容）
+	nodeFeatureTLSTunnelUDP = "tls_tunnel_udp"
 	// 隧道客户端的回环端口避开 Linux 默认的临时端口范围（32768-60999），
 	// 免得本机出站连接偶尔占住它导致客户端起不来。
 	tunnelLocalPortMax = 64999
@@ -30,6 +32,8 @@ type tunnelClientPayload struct {
 	User   string `json:"user"`
 	Pass   string `json:"pass"`
 	Target string `json:"target"`
+	// UDPTarget 非空时客户端同时在本地端口监听 UDP，经隧道转到这里
+	UDPTarget string `json:"udp_target,omitempty"`
 }
 
 type tunnelServerPayload struct {
@@ -44,8 +48,24 @@ type nodeTunnelPayload struct {
 
 func tunnelClientName(tag string) string { return "c-" + tag }
 
+// ruleTunnelTarget 是隧道的 TCP 落地地址；规则没开 TCP 时为空。
 func ruleTunnelTarget(r *Rule) string {
+	if !r.EnableTCP {
+		return ""
+	}
 	return net.JoinHostPort(r.RemoteHost, strconv.Itoa(r.RemoteTCPPort))
+}
+
+// ruleTunnelUDPTarget 是隧道的 UDP 落地地址；规则没开 UDP 时为空。
+func ruleTunnelUDPTarget(r *Rule) string {
+	if !r.EnableUDP {
+		return ""
+	}
+	port := r.RemoteUDPPort
+	if port == 0 {
+		port = r.RemoteTCPPort
+	}
+	return net.JoinHostPort(r.RemoteHost, strconv.Itoa(port))
 }
 
 func nodeTunnelAddr(n *Node) string {
@@ -91,17 +111,18 @@ func (s *Store) nodeLocked(id int64) *Node {
 	return nil
 }
 
-// tcpPortTakenLocked 报告节点上某个 TCP 端口是否已被监听、隧道回环端口或隧道出口端口占用。
+// tcpPortTakenLocked 报告节点上某个端口是否已被监听、隧道回环端口或隧道出口端口占用。
+// 隧道客户端在回环端口上同时监听 TCP 和 UDP，所以 TCP、UDP 监听都算占用；
 // 回环端口按任意监听地址算冲突（0.0.0.0 的监听同样会占住 127.0.0.1）。
 func (s *Store) tcpPortTakenLocked(nodeID int64, port int, self *Rule) bool {
-	if self != nil && self.EnableTCP && self.ListenPort == port {
+	if self != nil && (self.EnableTCP || self.EnableUDP) && self.ListenPort == port {
 		return true
 	}
 	for _, x := range s.st.Rules {
 		if x.NodeID != nodeID || (self != nil && x.Tag == self.Tag) {
 			continue
 		}
-		if (x.EnableTCP && x.ListenPort == port) || x.TunnelLocalPort == port {
+		if ((x.EnableTCP || x.EnableUDP) && x.ListenPort == port) || x.TunnelLocalPort == port {
 			return true
 		}
 	}
@@ -154,7 +175,7 @@ func (s *Store) prepareTunnelLocked(r *Rule) error {
 
 // tunnelPortClashLocked 检查规则的 TCP 监听端口是否撞上别的规则的隧道回环端口或节点的隧道出口端口。
 func (s *Store) tunnelPortClashLocked(r *Rule) string {
-	if !r.EnableTCP || r.NodeID == 0 {
+	if !(r.EnableTCP || r.EnableUDP) || r.NodeID == 0 {
 		return ""
 	}
 	for _, x := range s.st.Rules {
@@ -162,7 +183,7 @@ func (s *Store) tunnelPortClashLocked(r *Rule) string {
 			return fmt.Sprintf("端口 %d 已被规则 %s 的 TLS 隧道占用", r.ListenPort, x.Tag)
 		}
 	}
-	if n := s.nodeLocked(r.NodeID); n != nil && n.TunnelPort == r.ListenPort {
+	if n := s.nodeLocked(r.NodeID); n != nil && n.TunnelPort == r.ListenPort && r.EnableTCP {
 		return fmt.Sprintf("端口 %d 是该节点的 TLS 隧道出口端口", r.ListenPort)
 	}
 	return ""
@@ -222,7 +243,8 @@ func (s *Store) TunnelPayloadForNode(nodeID int64) *nodeTunnelPayload {
 		}
 		pass := tunnelSecretFor(s.st.TunnelKey, r.Tag)
 		if r.TunnelExitID == nodeID && p.Server != nil {
-			p.Server.Users = append(p.Server.Users, tunnelUser{User: r.Tag, Pass: pass, Target: ruleTunnelTarget(r)})
+			// tunnelUser 的 Target/UDPTarget 为空表示该协议不放行
+			p.Server.Users = append(p.Server.Users, tunnelUser{User: r.Tag, Pass: pass, Target: ruleTunnelTarget(r), UDPTarget: ruleTunnelUDPTarget(r)})
 		}
 		if r.NodeID == nodeID && r.TunnelLocalPort != 0 && exit.TunnelPort != 0 && exit.Address != "" {
 			pin := ParseNodeReport(exit).TunnelFP
@@ -230,13 +252,14 @@ func (s *Store) TunnelPayloadForNode(nodeID int64) *nodeTunnelPayload {
 				continue
 			}
 			p.Clients = append(p.Clients, tunnelClientPayload{
-				Name:   tunnelClientName(r.Tag),
-				Listen: net.JoinHostPort("127.0.0.1", strconv.Itoa(r.TunnelLocalPort)),
-				Server: nodeTunnelAddr(exit),
-				Pin:    pin,
-				User:   r.Tag,
-				Pass:   pass,
-				Target: ruleTunnelTarget(r),
+				Name:      tunnelClientName(r.Tag),
+				Listen:    net.JoinHostPort("127.0.0.1", strconv.Itoa(r.TunnelLocalPort)),
+				Server:    nodeTunnelAddr(exit),
+				Pin:       pin,
+				User:      r.Tag,
+				Pass:      pass,
+				Target:    ruleTunnelTarget(r),
+				UDPTarget: ruleTunnelUDPTarget(r),
 			})
 		}
 	}

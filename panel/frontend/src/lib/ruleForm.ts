@@ -277,10 +277,11 @@ export function withProto(f: RuleForm, proto: Proto): RuleForm {
   return { ...f, proto };
 }
 
-// 隧道只转 TCP：打开时关掉 UDP，切回直连时还原
+// 隧道同时转 TCP 和 UDP（UDP over TCP），切换隧道不改协议；
+// proto_memo 只为旧表单状态保留：切回直连时还原
 export function withTunnel(f: RuleForm, exit: string): RuleForm {
   if (exit === "0") return { ...(f.proto_memo ? withProto(f, f.proto_memo) : f), tunnel_exit_id: exit, proto_memo: "" };
-  return { ...withProto(f, "tcp"), tunnel_exit_id: exit, proto_memo: f.proto_memo || (f.proto === "tcp" ? "" : f.proto) };
+  return { ...f, tunnel_exit_id: exit };
 }
 
 export interface FieldChange { label: string; from: string; to: string }

@@ -307,8 +307,8 @@ function RuleFormView({ mode, rule, nodes, rules, onClose, onSaved }: Props) {
             <Segments multi label="协议" items={(["tcp", "udp"] as const).map((k) => {
               const on = k === "tcp" ? hasTcp : hasUdp;
               return {
-                label: k.toUpperCase(), on, onClick: () => toggleProto(k), disabled: tunnel && k === "udp",
-                title: tunnel ? "TLS 隧道仅支持 TCP" : on && f.proto !== "both" ? "至少启用一个" : undefined,
+                label: k.toUpperCase(), on, onClick: () => toggleProto(k),
+                title: on && f.proto !== "both" ? "至少启用一个" : undefined,
               };
             })} />
           </Field>
