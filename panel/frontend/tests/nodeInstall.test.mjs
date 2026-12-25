@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import test from "node:test";
 import { loadTS } from "./load-ts.mjs";
 
@@ -33,4 +34,19 @@ test("HTTP connections are not falsely described as HTTPS or pinned", () => {
 
 test("generated shell assignments quote values", () => {
   assert.match(nodeInstallCommand("https://panel.example", "a'b", direct, "public"), /PANEL_NODE_KEY='a'\\''b'/);
+});
+
+test("script download uses the mirror only for mainland China IPs", () => {
+  const command = nodeInstallCommand("https://panel.example", "secret", direct, "auto");
+  const run = (shell, trace, info) => execFileSync(shell, ["-c", `
+curl() { case "$*" in *cdn-cgi*) ${trace} ;; *ipinfo*) ${info} ;; *) echo "$2" ;; esac; }
+bash() { :; }
+${command}`], { encoding: "utf8" }).trim();
+  const raw = "https://raw.githubusercontent.com/leoch627/relay-panel/main/panel_install.sh";
+  for (const shell of ["sh", "bash"]) {
+    assert.equal(run(shell, "printf 'ip=1\\nloc=CN\\ntls=x\\n'", "return 1"), `https://ghfast.top/${raw}`);
+    assert.equal(run(shell, "return 1", "echo CN"), `https://ghfast.top/${raw}`);
+    assert.equal(run(shell, "printf 'loc=HK\\n'", "echo CN"), raw);
+    assert.equal(run(shell, "return 1", "return 1"), raw);
+  }
 });

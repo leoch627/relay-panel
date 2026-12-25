@@ -23,8 +23,11 @@
 主控（root，需 systemd）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/leoch627/relay-panel/main/panel_install.sh -o panel_install.sh && bash panel_install.sh
+P=; case "$(curl -fsS -m 4 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || curl -fsS -m 4 https://ipinfo.io/country 2>/dev/null)" in *loc=CN*|CN) P=https://ghfast.top/;; esac
+curl -fsSL "$P"https://raw.githubusercontent.com/leoch627/relay-panel/main/panel_install.sh -o panel_install.sh && bash panel_install.sh
 ```
+
+第一行检测出口 IP，国内机器自动经 `ghfast.top` 镜像下载；安装脚本里的源码克隆和程序下载也一样。海外机器只直连 GitHub。`GH_PROXY=https://前缀/` 可换镜像，`GH_PROXY=none` 关闭镜像。镜像下载的程序按 GitHub 直连或 GitHub API 给出的 SHA256 校验，拿不到校验值就不用。
 
 被控节点：主控「节点管理」页添加节点，复制给出的命令在被控机执行即可（优先下载 Releases 预编译单文件客户端，失败回退源码编译）。
 
@@ -42,7 +45,7 @@ curl -fsSL https://raw.githubusercontent.com/leoch627/relay-panel/main/panel_ins
 注意事项：
 
 - 节点从 v1.2.0 起支持远程升级；更早的节点需在节点上重新执行一次安装命令。
-- 主控和节点都需要能访问 `github.com`；可在服务环境里设置 `HTTPS_PROXY`。`PANEL_UPDATE_REPO=owner/name` 可改用自己的仓库，`PANEL_SELF_UPDATE=0` 关闭在线升级。
+- 主控检查更新需要能访问 `api.github.com`。国内 IP 的机器自动经 `ghfast.top` 下载发行包，校验值仍只从 `github.com` 或 `api.github.com` 获取；`GH_PROXY` 可指定镜像前缀，`none` 关闭。可在服务环境里设置 `HTTPS_PROXY`。`PANEL_UPDATE_REPO=owner/name` 可改用自己的仓库，`PANEL_SELF_UPDATE=0` 关闭在线升级。
 - 校验清单与发行包来自同一个发布，能发现下载损坏，但不等同于签名：发布的可信度取决于仓库的发布权限。
 - 主控本机的 `tcp_pool` 内核不随面板升级，仍由安装脚本更新。
 - 发布方式：把 `panel/api.go` 的 `panelSemver` 改为新版本号，推送同名标签 `vX.Y.Z`，CI 会构建并上传发行包与 `SHA256SUMS`（标签与版本号不一致时构建失败），同时发布同版本的 Docker 镜像。

@@ -30,6 +30,8 @@ import (
 //   - 下载地址只由本机配置的仓库和 vX.Y.Z 标签拼出，主控下发给节点的只有标签，
 //     不能让节点去下载任意地址；
 //   - 只升不降，主控被冒充也无法把节点退回到有已知问题的旧版本；
+//   - 国内 IP 的机器经镜像下载发行包，但校验值只从 github.com 或 api.github.com 直连获取，
+//     镜像篡改内容会被校验拦下；
 //   - 校验清单与二进制来自同一个发布，能发现下载损坏和被截断，但不能替代签名：
 //     发布本身的可信度取决于 GitHub 仓库的发布权限。
 
@@ -41,9 +43,13 @@ const (
 	updateRetryAfter  = 10 * time.Minute
 	updateMaxBinary   = 128 << 20
 	updateTimeout     = 10 * time.Minute
+	updateTryTimeout  = 4 * time.Minute // 还有备用线路时，单条线路的下载上限
+	updateMetaTimeout = 45 * time.Second
+	githubMirror      = "https://ghfast.top/"
 )
 
 var (
+	countryRe    = regexp.MustCompile(`(?m)^(?:loc=)?([A-Z]{2})\s*$`)
 	releaseTagRe = regexp.MustCompile(`^v(\d{1,4})\.(\d{1,4})\.(\d{1,4})$`)
 	updateRepoRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$`)
 	sha256HexRe  = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
@@ -114,6 +120,7 @@ type Updater struct {
 	disabledReason string // 非空：本进程不能替换自身
 	exe            string // 启动时解析一次；替换后 /proc/self/exe 会指向旧文件
 	restart        func() error
+	mirrors        func(ctx context.Context) []string // 按尝试顺序返回下载前缀，"" 为直连；nil 只直连
 
 	mu        sync.Mutex
 	cached    *ReleaseInfo
@@ -164,6 +171,9 @@ func NewUpdater(dryRun, slave bool) *Updater {
 		u.exe = exe
 	} else if u.disabledReason == "" {
 		u.disabledReason = "无法确定自身可执行文件路径"
+	}
+	u.mirrors = func(ctx context.Context) []string {
+		return downloadPrefixes(os.Getenv("GH_PROXY"), func() string { return u.country(ctx) })
 	}
 	u.restart = func() error { return syscall.Exec(u.exe, os.Args, os.Environ()) }
 	return u
@@ -284,8 +294,105 @@ func (u *Updater) releaseAssetURL(tag, name string) string {
 	return u.downloadBase + "/" + u.repo + "/releases/download/" + tag + "/" + name
 }
 
-// fetchChecksum 从发布的 SHA256SUMS 里取出指定文件的校验和。
+// downloadPrefixes 决定下载线路：国内先镜像后直连，海外只直连，查不到归属地先直连后镜像。
+// proxy 是 GH_PROXY 的值：前缀地址表示指定镜像，none 表示不用镜像。
+func downloadPrefixes(proxy string, country func() string) []string {
+	if proxy == "none" {
+		return []string{""}
+	}
+	if proxy != "" {
+		if strings.HasPrefix(proxy, "https://") {
+			return []string{strings.TrimRight(proxy, "/") + "/", ""}
+		}
+		log.Printf("[update] 忽略不合法的 GH_PROXY（需以 https:// 开头或为 none）")
+	}
+	switch country() {
+	case "CN":
+		return []string{githubMirror, ""}
+	case "":
+		return []string{"", githubMirror}
+	default:
+		return []string{""}
+	}
+}
+
+// country 返回本机出口 IP 的国家代码，查不到时为空。
+func (u *Updater) country(ctx context.Context) string {
+	for _, url := range []string{"https://www.cloudflare.com/cdn-cgi/trace", "https://ipinfo.io/country"} {
+		if c := u.countryFrom(ctx, url); c != "" {
+			return c
+		}
+	}
+	return ""
+}
+
+func (u *Updater) countryFrom(ctx context.Context, url string) string {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	resp, err := u.get(ctx, url)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	if err != nil {
+		return ""
+	}
+	if m := countryRe.FindSubmatch(data); m != nil {
+		return string(m[1])
+	}
+	return ""
+}
+
+// fetchChecksum 取指定文件的校验和：优先发布里的 SHA256SUMS，github.com 不通时用 GitHub API
+// 给出的 digest。两者都直连，绝不经过镜像。
 func (u *Updater) fetchChecksum(ctx context.Context, tag, asset string) (string, error) {
+	sum, err := u.checksumFromSums(ctx, tag, asset)
+	if err == nil {
+		return sum, nil
+	}
+	if sum, apiErr := u.checksumFromAPI(ctx, tag, asset); apiErr == nil {
+		return sum, nil
+	} else {
+		return "", fmt.Errorf("%w；GitHub API 也取不到校验值: %v", err, apiErr)
+	}
+}
+
+func (u *Updater) checksumFromAPI(ctx context.Context, tag, asset string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, updateMetaTimeout)
+	defer cancel()
+	resp, err := u.get(ctx, u.apiBase+"/repos/"+u.repo+"/releases/tags/"+tag)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	var body struct {
+		Assets []struct {
+			Name   string `json:"name"`
+			Digest string `json:"digest"`
+		} `json:"assets"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
+		return "", err
+	}
+	for _, a := range body.Assets {
+		if sum, ok := strings.CutPrefix(a.Digest, "sha256:"); a.Name == asset && ok && sha256HexRe.MatchString(sum) {
+			return strings.ToLower(sum), nil
+		}
+	}
+	return "", fmt.Errorf("没有 %s 的 digest", asset)
+}
+
+// checksumFromSums 从发布的 SHA256SUMS 里取出指定文件的校验和。
+func (u *Updater) checksumFromSums(ctx context.Context, tag, asset string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, updateMetaTimeout)
+	defer cancel()
 	resp, err := u.get(ctx, u.releaseAssetURL(tag, "SHA256SUMS"))
 	if err != nil {
 		return "", fmt.Errorf("下载校验清单失败: %w", err)
@@ -308,6 +415,36 @@ func (u *Updater) fetchChecksum(ctx context.Context, tag, asset string) (string,
 		}
 	}
 	return "", fmt.Errorf("校验清单里没有 %s", asset)
+}
+
+// downloadAsset 把发行包写入 tmp（先清空）并核对 SHA256。
+func (u *Updater) downloadAsset(ctx context.Context, tmp *os.File, url, asset, sum string) error {
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	if err := tmp.Truncate(0); err != nil {
+		return err
+	}
+	resp, err := u.get(ctx, url)
+	if err != nil {
+		return fmt.Errorf("下载 %s 失败: %w", asset, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("下载 %s 失败: HTTP %d", asset, resp.StatusCode)
+	}
+	hash := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmp, hash), io.LimitReader(resp.Body, updateMaxBinary+1))
+	if err != nil {
+		return fmt.Errorf("下载 %s 中断: %w", asset, err)
+	}
+	if n > updateMaxBinary {
+		return fmt.Errorf("%s 超过大小上限", asset)
+	}
+	if got := hex.EncodeToString(hash.Sum(nil)); got != sum {
+		return fmt.Errorf("%s 校验和不匹配（期望 %s，实际 %s）", asset, sum, got)
+	}
+	return nil
 }
 
 // Fetch 下载并校验 tag 对应的发行包，返回与自身同目录的临时文件路径。
@@ -351,24 +488,26 @@ func (u *Updater) Fetch(ctx context.Context, tag string) (string, error) {
 		}
 	}()
 
-	resp, err := u.get(ctx, u.releaseAssetURL(tag, asset))
+	prefixes := []string{""}
+	if u.mirrors != nil {
+		prefixes = u.mirrors(ctx)
+	}
+	for i, prefix := range prefixes {
+		tryCtx, cancel := ctx, context.CancelFunc(func() {})
+		if i < len(prefixes)-1 {
+			tryCtx, cancel = context.WithTimeout(ctx, updateTryTimeout)
+		}
+		err = u.downloadAsset(tryCtx, tmp, prefix+u.releaseAssetURL(tag, asset), asset, sum)
+		cancel()
+		if err == nil {
+			break
+		}
+		if i < len(prefixes)-1 {
+			log.Printf("[update] %v，换一条线路重试", err)
+		}
+	}
 	if err != nil {
-		return "", fmt.Errorf("下载 %s 失败: %w", asset, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("下载 %s 失败: HTTP %d", asset, resp.StatusCode)
-	}
-	hash := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmp, hash), io.LimitReader(resp.Body, updateMaxBinary+1))
-	if err != nil {
-		return "", fmt.Errorf("下载 %s 中断: %w", asset, err)
-	}
-	if n > updateMaxBinary {
-		return "", fmt.Errorf("%s 超过大小上限", asset)
-	}
-	if got := hex.EncodeToString(hash.Sum(nil)); got != sum {
-		return "", fmt.Errorf("%s 校验和不匹配（期望 %s，实际 %s）", asset, sum, got)
+		return "", err
 	}
 	if err := tmp.Sync(); err != nil {
 		return "", err

@@ -11,6 +11,8 @@
 #   PANEL_MASTER_URL    主控面板地址，如 https://master-ip:8081
 #   PANEL_NODE_KEY      节点密钥（主控「节点管理」页生成）
 #   PANEL_TLS_FP        主控证书 SHA256 指纹（主控启用 TLS 时由节点管理页附带）
+# 通用环境变量：
+#   GH_PROXY            GitHub 镜像前缀；默认国内 IP 自动用 https://ghfast.top/，none 表示不用镜像
 set -euo pipefail
 
 PANEL_REPO="${PANEL_REPO:-leoch627/relay-panel}"
@@ -75,6 +77,79 @@ case "$(uname -m)" in
 esac
 echo "架构: linux-$ARCH"
 
+# ---------- GitHub 下载（国内 IP 自动走镜像） ----------
+# 国内：先镜像后直连；海外：只直连；查不到归属地：先直连后镜像。
+# GH_PROXY=https://前缀/ 指定镜像，GH_PROXY=none 关闭镜像。
+GH_MIRROR="https://ghfast.top/"
+GH_ROUTES=()
+GH_COUNTRY=""
+# 本机出口 IP 的国家代码，查不到时为 unknown
+gh_country() {
+    if [ -z "$GH_COUNTRY" ]; then
+        GH_COUNTRY="$(curl -fsS -m 4 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^loc=\([A-Z][A-Z]\).*/\1/p' || true)"
+        [ -n "$GH_COUNTRY" ] || GH_COUNTRY="$(curl -fsS -m 4 https://ipinfo.io/country 2>/dev/null | sed -n 's/^\([A-Z][A-Z]\)[[:space:]]*$/\1/p' || true)"
+        [ -n "$GH_COUNTRY" ] || GH_COUNTRY=unknown
+    fi
+}
+
+# 按尝试顺序设置 GH_ROUTES：direct 或镜像前缀
+gh_routes() {
+    [ "${#GH_ROUTES[@]}" -eq 0 ] || return 0
+    case "${GH_PROXY:-}" in
+        none) GH_ROUTES=(direct); return 0 ;;
+        ?*)   GH_ROUTES=("${GH_PROXY%/}/" direct); return 0 ;;
+    esac
+    gh_country
+    case "$GH_COUNTRY" in
+        CN)      GH_ROUTES=("$GH_MIRROR" direct); echo "检测到国内 IP，GitHub 下载走镜像 $GH_MIRROR" >&2 ;;
+        unknown) GH_ROUTES=(direct "$GH_MIRROR") ;;
+        *)       GH_ROUTES=(direct) ;;
+    esac
+}
+
+# 克隆 GitHub 仓库：gh_clone owner/repo 目录 [git 参数...]
+# 镜像拿到的代码用 GitHub API 返回的提交号核对，对不上就丢弃。
+gh_clone() {
+    local repo="$1" dst="$2" ref=HEAD route url want got
+    shift 2
+    [ "${1:-}" != "--branch" ] || ref="$2"
+    gh_routes
+    for route in "${GH_ROUTES[@]}"; do
+        url="https://github.com/${repo}.git"
+        [ "$route" = direct ] || url="$route$url"
+        find "$dst" -mindepth 1 -delete 2>/dev/null || true
+        if ! GIT_TERMINAL_PROMPT=0 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 clone --depth 1 "$@" "$url" "$dst" >&2; then
+            echo "克隆失败: $url" >&2
+            continue
+        fi
+        [ "$route" != direct ] || return 0
+        got="$(git -C "$dst" rev-parse HEAD)"
+        want="$(curl -fsS -m 15 -H 'Accept: application/vnd.github.sha' "https://api.github.com/repos/${repo}/commits/${ref}" 2>/dev/null || true)"
+        if [[ ! "$want" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "警告：连不上 GitHub API，无法核对镜像代码是否被篡改（提交 $got），继续安装。" >&2
+            return 0
+        fi
+        [ "$got" != "$want" ] || return 0
+        echo "镜像代码与 GitHub 不一致（镜像 $got，GitHub $want），已丢弃。" >&2
+    done
+    find "$dst" -mindepth 1 -delete 2>/dev/null || true
+    return 1
+}
+
+# 发行包的 SHA256：只信直连的 SHA256SUMS 或 GitHub API，绝不从镜像取
+gh_asset_sha256() {
+    local repo="$1" asset="$2" sum
+    sum="$(curl -fsSL --connect-timeout 10 -m 30 "https://github.com/${repo}/releases/latest/download/SHA256SUMS" 2>/dev/null |
+        awk -v f="$asset" '($2 == f || $2 == "*" f) { print $1; exit }' || true)"
+    if [[ ! "$sum" =~ ^[0-9a-f]{64}$ ]]; then
+        sum="$(curl -fsS -m 30 "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null | tr ',' '\n' |
+            awk -v f="\"$asset\"" -F': *' '/^[[:space:]{]*"name":/ { hit = ($2 == f) }
+                hit && /^[[:space:]]*"digest":/ { gsub(/.*sha256:|".*$/, ""); print; exit }' || true)"
+    fi
+    [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s' "$sum"
+}
+
 # ---------- 源码（按需获取：主控立即克隆；被控端单文件快路径成功则完全不需要源码） ----------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC_DIR=""
@@ -95,7 +170,7 @@ get_source() {
     SRC_DIR="$(mktemp -d /tmp/relay-panel-src.XXXXXX)"
     CLONED=1
     echo "克隆仓库 $PANEL_REPO ..."
-    git clone --depth 1 "https://github.com/${PANEL_REPO}.git" "$SRC_DIR"
+    gh_clone "$PANEL_REPO" "$SRC_DIR" || { echo "错误：无法从 GitHub 获取源码" >&2; return 1; }
 }
 
 if [ "$PANEL_SLAVE" != "1" ]; then
@@ -223,24 +298,39 @@ if [ "$PANEL_SLAVE" = "1" ]; then
     # ---------- 被控端快路径：优先单文件客户端（免 gcc / 免编译） ----------
     # 单文件客户端：GitHub Releases 预编译（Go 静态 + 内嵌 musl tcp_pool，Alpine 可用）
     install_client_prebuilt() {
-        local url="${PANEL_CLIENT_URL:-https://github.com/${PANEL_REPO}/releases/latest/download/relay-panel-client-linux-${ARCH}}"
+        local asset="relay-panel-client-linux-${ARCH}" route url tmp sum="" routes
         command -v curl >/dev/null 2>&1 || return 1
-        echo "尝试下载单文件客户端: $url"
-        local tmp
-        tmp="$(mktemp "${PANEL_BIN}.download.XXXXXX")"
-        if ! curl -fsSL --connect-timeout 10 -o "$tmp" "$url"; then
+        if [ -n "${PANEL_CLIENT_URL:-}" ]; then
+            routes=(custom)
+        else
+            gh_routes
+            routes=("${GH_ROUTES[@]}")
+            sum="$(gh_asset_sha256 "$PANEL_REPO" "$asset" || true)"
+        fi
+        for route in "${routes[@]}"; do
+            url="https://github.com/${PANEL_REPO}/releases/latest/download/${asset}"
+            case "$route" in
+                custom) url="$PANEL_CLIENT_URL" ;;
+                direct) ;;
+                *)  [ -n "$sum" ] || { echo "拿不到 GitHub 的校验值，不使用镜像下载的程序。"; continue; }
+                    url="$route$url" ;;
+            esac
+            echo "尝试下载单文件客户端: $url"
+            tmp="$(mktemp "${PANEL_BIN}.download.XXXXXX")"
+            if ! curl -fsSL --connect-timeout 10 --speed-limit 1000 --speed-time 30 -o "$tmp" "$url"; then
+                echo "下载失败。"
+            elif [ -n "$sum" ] && [ "$(sha256sum "$tmp" | awk '{print $1}')" != "$sum" ]; then
+                echo "SHA256 校验失败，已丢弃: $url"
+            elif chmod +x "$tmp" && "$tmp" -version 2>/dev/null | grep -q '^relay-panel v[0-9]'; then
+                mv -f "$tmp" "$PANEL_BIN"
+                echo "单文件客户端就绪（内嵌 musl tcp_pool，免编译）。"
+                return 0
+            else
+                echo "客户端无法运行。"
+            fi
             rm -f "$tmp"
-            echo "下载失败，回退源码安装。"
-            return 1
-        fi
-        chmod +x "$tmp"
-        if "$tmp" -version 2>/dev/null | grep -q '^relay-panel v[0-9]'; then
-            mv -f "$tmp" "$PANEL_BIN"
-            echo "单文件客户端就绪（内嵌 musl tcp_pool，免编译）。"
-            return 0
-        fi
-        echo "客户端无法运行，回退源码安装。"
-        rm -f "$tmp"
+        done
+        echo "没有可用的单文件客户端，回退源码安装。"
         return 1
     }
 
