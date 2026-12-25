@@ -40,6 +40,16 @@ test("invalid ports and protocol tokens are errors instead of silent fallbacks",
   }
 });
 
+test("error messages name the line and say what to fix", () => {
+  const { errors } = parseBatchRules("20001\n\n0 host\n20003 host abc\n20004 host 1 2 3\n20005 host udp 53", [], 0);
+  assert.equal(errors.length, 5);
+  assert.match(errors[0], /^第 1 行没写全/);
+  assert.match(errors[1], /^第 3 行的入口端口不对/);
+  assert.match(errors[2], /^第 4 行的落地机端口不对/);
+  assert.match(errors[3], /^第 5 行内容太多/);
+  assert.match(errors[4], /^第 6 行的 tcp、udp 要写在最后/);
+});
+
 test("duplicate explicit labels are reported, comments and blank lines are ignored", () => {
   const result = parseBatchRules("# note\n\nold:20001 host\nnew:20002 host\nnew:20003 host", ["old"], 0);
   assert.equal(result.rules.length, 1);

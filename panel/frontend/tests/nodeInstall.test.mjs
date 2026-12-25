@@ -15,7 +15,7 @@ test("direct self-signed HTTPS installs with the recommended fingerprint", () =>
 test("HTTPS proxy does not pin the origin certificate", () => {
   const command = nodeInstallCommand("https://panel.example", "secret", { ...direct, pin_recommended: false }, "auto");
   assert.doesNotMatch(command, /PANEL_TLS_FP=/);
-  assert.match(command, /系统 CA/);
+  assert.match(command, /正规 HTTPS 证书/);
   assert.doesNotMatch(command, /未加密/);
 });
 
@@ -31,7 +31,7 @@ test("manual pin is possible when proxy detection is ambiguous", () => {
 test("HTTP connections are not falsely described as HTTPS or pinned", () => {
   const command = nodeInstallCommand("http://127.0.0.1:8081", "secret", direct, "auto");
   assert.doesNotMatch(command, /PANEL_TLS_FP=/);
-  assert.match(command, /HTTP，节点通信未加密/);
+  assert.match(command, /HTTP，和面板的通信没有加密/);
 });
 
 test("generated shell assignments quote values", () => {
