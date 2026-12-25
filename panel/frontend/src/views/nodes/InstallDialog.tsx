@@ -63,7 +63,7 @@ export function InstallDialog({ target, tls, live, onClose }: { target: InstallT
           ]} />
           {panelFailed && <RawError text={`面板源不可用：${info?.error || "未知原因"}`} />}
         </div>
-        {location.protocol === "https:" && (
+        {location.protocol === "https:" ? (
           <div className={row}>
             <span className={label}>TLS 校验</span>
             <Segmented label="TLS 校验" value={tlsMode} onChange={setTLSMode} options={[
@@ -72,6 +72,8 @@ export function InstallDialog({ target, tls, live, onClose }: { target: InstallT
               { value: "pin", label: "固定指纹", disabled: !tls?.fingerprint, title: "直连主控自签证书" },
             ]} />
           </div>
+        ) : (
+          <div className={row}><span className={label}>TLS 校验</span><span className="text-xs text-warning">HTTP，节点通信未加密</span></div>
         )}
         {reason === "rekey" && (
           <div className={row}>
