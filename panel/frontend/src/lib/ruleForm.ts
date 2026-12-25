@@ -1,4 +1,6 @@
-// 规则表单与规则表用到的纯函数，单独放一个文件便于测试（不要引入 @/ 别名）
+import type { Rule } from "@/api";
+
+// 规则表单与规则表用到的纯函数，单独放一个文件便于测试（只能 import type，否则测试加载不了）
 
 // 把粘贴进来的 "1.2.3.4:443"、"[2001:db8::1]:443"、"host.example:443" 拆成主机和端口。
 // 不带端口、裸 IPv6 或端口非法时返回 null，调用方保持原样。
@@ -61,7 +63,8 @@ export function rateToKBps(value: string, unit: RateUnit): number | null {
 export function rateError(value: string, unit: RateUnit): string | null {
   const kb = rateToKBps(value, unit);
   if (kb === null) return "请输入非负数字";
-  if (kb === 0 && Number(value.trim()) > 0) return unit === "kbs" ? "限速最小 1 KB/s，填 0 或留空表示不限速" : "限速太小，最小约 0.008 Mbps（1 KB/s），填 0 或留空表示不限速";
+  if (kb > 10000000) return "最大 10000000 KB/s";
+  if (kb === 0 && Number(value.trim()) > 0) return "最小 1 KB/s，留空不限";
   return null;
 }
 
@@ -143,4 +146,201 @@ export function applyPastedPort<T extends RemotePorts>(f: T, port: string): { ne
   }
   if (f.enable_udp) return { next: { ...f, remote_udp_port: port }, keptUdp: false };
   return { next: { ...f, remote_tcp_port: port }, keptUdp: false };
+}
+
+// ---------- 规则表单 ----------
+
+export type Proto = "both" | "tcp" | "udp";
+
+export interface RuleForm {
+  tag: string; remark: string; listen_ip: string; listen_port: string;
+  /** host:port；只开 UDP 时端口指 UDP 端口 */
+  target: string;
+  /** 独立 UDP 端口，留空同 TCP */
+  udp_port: string;
+  proto: Proto;
+  /** 切到只 UDP 前的 TCP 端口，切回来时还原 */
+  tcp_port_memo: string;
+  /** 开隧道前的协议，切回直连时还原 */
+  proto_memo: Proto | "";
+  node_ids: string[];
+  rate_limit: string; rate_unit: RateUnit; quota_gb: string;
+  advanced: Record<string, string>;
+  proxy_protocol: string;
+  /** "0" 直连，"" 隧道但还没选出口 */
+  tunnel_exit_id: string;
+}
+
+// 表单里显示不全的原值。对应输入没动过时提交原值，避免只打开再保存就改了数据
+export interface RuleOrigin { target: string; host: string; port: string; quota_gb: string; quota_bytes: number }
+
+export const emptyRuleForm: RuleForm = {
+  tag: "", remark: "", listen_ip: "0.0.0.0", listen_port: "", target: "", udp_port: "", proto: "both",
+  tcp_port_memo: "", proto_memo: "", node_ids: [], rate_limit: "", rate_unit: "mbps", quota_gb: "",
+  advanced: {}, proxy_protocol: "0", tunnel_exit_id: "0",
+};
+export const emptyRuleOrigin: RuleOrigin = { target: "", host: "", port: "", quota_gb: "", quota_bytes: 0 };
+
+export const isPort = (s: string) => /^\d+$/.test(s) && +s >= 1 && +s <= 65535;
+
+export function joinHostPort(host: string, port: string | number): string {
+  const h = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  return port ? `${h}:${port}` : h;
+}
+
+export type Target = { host: string; port: string; error?: undefined } | { error: string; host?: undefined; port?: undefined };
+
+// 接受 host:port、host 空格 port、[v6]:port，以及带 scheme / userinfo / 路径的链接
+export function parseTarget(input: string): Target {
+  const s = input.trim().replace(/：/g, ":").replace(/。/g, ".")
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").replace(/[/?#].*$/, "").replace(/^.*@/, "")
+    .replace(/^(\S+)\s+(\d+)$/, (_, h: string, p: string) => joinHostPort(h, p));
+  if (!s) return { error: "必填，格式 host:port" };
+  if (/\s/.test(s)) return { error: "格式应为 host:port" };
+  const hp = splitHostPort(s);
+  if (hp) {
+    const ok = s.startsWith("[") ? /^[0-9a-f:.]+$/i.test(hp.host) && hp.host.includes(":") : /^[a-z0-9._-]+$/i.test(hp.host);
+    return ok ? { host: hp.host, port: String(Number(hp.port)) } : { error: "host 不是合法 IP 或域名" };
+  }
+  if (!s.startsWith("[") && s.split(":").length > 2) return { error: "IPv6 格式 [addr]:port" };
+  if (/^(\[[^\]]*\]|[^:[\]]+):.+$/.test(s)) return { error: "端口需在 1-65535" };
+  return { error: "缺少端口" };
+}
+
+export function resolveTarget(f: RuleForm, origin: RuleOrigin): Target {
+  return origin.host && isPort(origin.port) && f.target === origin.target ? { host: origin.host, port: origin.port } : parseTarget(f.target);
+}
+
+// 和 utils 的 bytesToGBText 一样，最多 3 位小数
+const quotaText = (bytes: number) => (bytes ? String(Number((bytes / 1073741824).toFixed(3))) : "");
+
+const groupOf = (r: Rule, rules: Rule[]) => (r.group ? rules.filter((x) => x.group === r.group) : [r]);
+
+export function fromRule(r: Rule, rules: Rule[], duplicate = false): { form: RuleForm; origin: RuleOrigin } {
+  const rate = rateFromKBps(r.rate_limit_kbps);
+  const tcp = r.enable_tcp && r.remote_tcp_port ? String(r.remote_tcp_port) : "";
+  const udp = r.enable_udp && r.remote_udp_port ? String(r.remote_udp_port) : "";
+  const port = r.enable_tcp ? tcp : udp;
+  const target = joinHostPort(r.remote_host, port);
+  const quota = quotaText(r.traffic_quota_bytes);
+  return {
+    form: {
+      ...emptyRuleForm,
+      tag: duplicate ? "" : r.tag, remark: r.remark, listen_ip: r.listen_ip,
+      listen_port: duplicate ? "" : String(r.listen_port),
+      target, udp_port: r.enable_tcp && udp !== tcp ? udp : "",
+      proto: r.enable_tcp ? (r.enable_udp ? "both" : "tcp") : "udp",
+      node_ids: [...new Set([r, ...groupOf(r, rules)].map((x) => String(x.node_id)))],
+      rate_limit: rate.value, rate_unit: rate.unit, quota_gb: quota,
+      advanced: Object.fromEntries(Object.entries(r.advanced || {}).map(([k, v]) => [k, String(v)])),
+      proxy_protocol: String(r.proxy_protocol || 0),
+      tunnel_exit_id: String(r.tunnel_exit_id || 0),
+    },
+    origin: { target, host: r.remote_host, port, quota_gb: quota, quota_bytes: r.traffic_quota_bytes },
+  };
+}
+
+// tag 单独传，新建时可能是自动生成的
+export function toBody(f: RuleForm, origin: RuleOrigin, tag: string) {
+  const t = resolveTarget(f, origin);
+  const port = Number(t.port) || 0;
+  const tcp = f.proto !== "udp", udp = f.proto !== "tcp";
+  return {
+    tag, remark: f.remark.trim(), listen_ip: f.listen_ip.trim(),
+    listen_port: Number(f.listen_port), remote_host: t.host || "",
+    remote_tcp_port: tcp ? port : 0,
+    remote_udp_port: !udp ? 0 : tcp ? Number(f.udp_port) || port : port,
+    enable_tcp: tcp, enable_udp: udp,
+    node_id: Number(f.node_ids[0]) || 0,
+    node_ids: f.node_ids.map((x) => Number(x) || 0),
+    rate_limit_kbps: rateToKBps(f.rate_limit, f.rate_unit) || 0,
+    traffic_quota_bytes: f.quota_gb === origin.quota_gb ? origin.quota_bytes : Math.round((parseFloat(f.quota_gb) || 0) * 1073741824),
+    proxy_protocol: tcp ? Number(f.proxy_protocol) || 0 : 0,
+    tunnel_exit_id: Number(f.tunnel_exit_id) || 0,
+    advanced: Object.fromEntries(Object.entries(f.advanced).filter(([, v]) => v !== "").map(([k, v]) => [k, parseInt(v, 10)])),
+  };
+}
+export type RuleBody = ReturnType<typeof toBody>;
+
+// 切协议时，目标框里的端口跟着换成对应协议的端口
+export function withProto(f: RuleForm, proto: Proto): RuleForm {
+  if (proto === f.proto) return f;
+  const t = parseTarget(f.target);
+  if (t.error === undefined) {
+    if (proto === "udp" && isPort(f.udp_port)) {
+      return { ...f, proto, target: joinHostPort(t.host, f.udp_port), udp_port: "", tcp_port_memo: t.port };
+    }
+    if (f.proto === "udp" && f.tcp_port_memo) {
+      return { ...f, proto, target: joinHostPort(t.host, f.tcp_port_memo), udp_port: t.port === f.tcp_port_memo ? "" : t.port, tcp_port_memo: "" };
+    }
+  }
+  return { ...f, proto };
+}
+
+// 隧道只转 TCP：打开时关掉 UDP，切回直连时还原
+export function withTunnel(f: RuleForm, exit: string): RuleForm {
+  if (exit === "0") return { ...(f.proto_memo ? withProto(f, f.proto_memo) : f), tunnel_exit_id: exit, proto_memo: "" };
+  return { ...withProto(f, "tcp"), tunnel_exit_id: exit, proto_memo: f.proto_memo || (f.proto === "tcp" ? "" : f.proto) };
+}
+
+export interface FieldChange { label: string; from: string; to: string }
+
+// 编辑时的变更列表，按提交内容比较，和实际写入的一致
+export function diffBody(a: RuleBody, b: RuleBody, nodeName: (id: number) => string): FieldChange[] {
+  const out: FieldChange[] = [];
+  const add = (label: string, from: string, to: string) => { if (from !== to) out.push({ label, from: from || "空", to: to || "空" }); };
+  const proto = (x: RuleBody) => [x.enable_tcp && "TCP", x.enable_udp && "UDP"].filter(Boolean).join("+");
+  const target = (x: RuleBody) => joinHostPort(x.remote_host, x.enable_tcp ? x.remote_tcp_port : x.remote_udp_port);
+  // 跟随 TCP 时不单独列出
+  const udp = (x: RuleBody) => (!x.enable_tcp || !x.enable_udp || x.remote_udp_port === x.remote_tcp_port ? "同 TCP" : String(x.remote_udp_port));
+  const rate = (n: number) => { const r = rateFromKBps(n); return n ? `${r.value} ${RATE_UNITS.find((u) => u.value === r.unit)?.label}` : "不限"; };
+  const quota = (n: number) => (n ? `${quotaText(n)} GB` : "不限");
+  const exit = (n: number) => (n ? `TLS 隧道 ${nodeName(n)}` : "直连");
+  const nodes = (x: RuleBody) => [...x.node_ids].sort((m, n) => m - n).map(nodeName).join(", ");
+  add("节点", nodes(a), nodes(b));
+  add("备注", a.remark, b.remark);
+  add("监听 IP", a.listen_ip, b.listen_ip);
+  add("监听端口", String(a.listen_port), String(b.listen_port));
+  add("协议", proto(a), proto(b));
+  add("目标", target(a), target(b));
+  if (b.enable_udp && b.enable_tcp) add("UDP 端口", udp(a), udp(b));
+  add("PROXY", a.proxy_protocol ? `v${a.proxy_protocol}` : "off", b.proxy_protocol ? `v${b.proxy_protocol}` : "off");
+  add("转发", exit(a.tunnel_exit_id), exit(b.tunnel_exit_id));
+  add("限速", rate(a.rate_limit_kbps), rate(b.rate_limit_kbps));
+  if (a.traffic_quota_bytes !== b.traffic_quota_bytes) {
+    const [x, y] = [quota(a.traffic_quota_bytes), quota(b.traffic_quota_bytes)];
+    if (x !== y) add("配额", x, y); else add("配额", `${a.traffic_quota_bytes} B`, `${b.traffic_quota_bytes} B`);
+  }
+  for (const k of new Set([...Object.keys(a.advanced), ...Object.keys(b.advanced)])) add(k, String(a.advanced[k] ?? "默认"), String(b.advanced[k] ?? "默认"));
+  return out;
+}
+
+const sameAdvanced = (a: Record<string, number>, b: Record<string, number>) => {
+  const k = Object.keys(a);
+  return k.length === Object.keys(b).length && k.every((x) => a[x] === b[x]);
+};
+
+// 和服务端 sameRuleConfig 一致：不含标签、节点和运行状态
+function sameConfig(r: Rule, b: RuleBody): boolean {
+  return r.listen_ip === b.listen_ip && r.listen_port === b.listen_port && r.remote_host === b.remote_host &&
+    r.enable_tcp === b.enable_tcp && r.enable_udp === b.enable_udp &&
+    (!b.enable_tcp || r.remote_tcp_port === b.remote_tcp_port) && (!b.enable_udp || r.remote_udp_port === b.remote_udp_port) &&
+    r.remark === b.remark && r.rate_limit_kbps === b.rate_limit_kbps && r.traffic_quota_bytes === b.traffic_quota_bytes &&
+    (r.enable_tcp ? r.proxy_protocol || 0 : 0) === b.proxy_protocol && (r.tunnel_exit_id || 0) === b.tunnel_exit_id &&
+    sameAdvanced(r.advanced || {}, b.advanced);
+}
+
+export interface SaveImpact { /** 会重新应用的实例，运行中的会重启 */ apply: Rule[]; restart: Rule[]; create: number[]; remove: Rule[] }
+
+// 保存对实例的影响。单条规则只要 PUT，主控就更新 UpdatedAt（或直接 RestartRule），节点按 revision 变化重启，
+// 改备注也一样；规则组里配置没变的成员不动，所以只增删节点不会重启留下的实例。
+export function saveImpact(rule: Rule, rules: Rule[], b: RuleBody): SaveImpact {
+  const runs = (r: Rule) => r.desired_state !== "stopped" && (!r.over_quota || !b.traffic_quota_bytes || b.traffic_quota_bytes > r.traffic_quota_bytes);
+  const done = (apply: Rule[], create: number[], remove: Rule[]) => ({ apply, restart: apply.filter(runs), create, remove });
+  if (!rule.group && b.node_ids.length === 1) {
+    return b.node_ids[0] === rule.node_id ? done([rule], [], []) : done([], b.node_ids, [rule]);
+  }
+  const members = groupOf(rule, rules);
+  const kept = members.filter((m, i) => b.node_ids.includes(m.node_id) && members.findIndex((x) => x.node_id === m.node_id) === i);
+  return done(kept.filter((m) => !sameConfig(m, b)), b.node_ids.filter((id) => !kept.some((m) => m.node_id === id)), members.filter((m) => !kept.includes(m)));
 }
