@@ -1,110 +1,74 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { Cpu, Globe, HardDrive, KeyRound, Loader2, MoreHorizontal, Pencil, Plus, RotateCcw, Server, Terminal, Trash2, Clock, Box, ShieldAlert } from "lucide-react";
+import { ArrowDown, ArrowUp, Loader2, Plus } from "lucide-react";
 import { api, errMsg, type NodeInfo } from "@/api";
-import { escTime, fmtBytes, fmtRelative } from "@/lib/utils";
+import { cn } from "@/lib/utils";
+import { readHashParams, writeHashParams } from "@/lib/route";
 import { usePolling } from "@/lib/usePolling";
-import { nodeInstallCommand, panelInstallReady, type InstallInfo, type InstallSource, type TLSInfo, type TLSMode } from "@/lib/nodeInstall";
-import { Badge } from "@/components/ui/badge";
+import type { TLSInfo } from "@/lib/nodeInstall";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Meter, Skeleton } from "@/components/ui/misc";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Tooltip } from "@/components/ui/tooltip";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { CodeBlock, CopyButton, EmptyState, ErrorBanner, PageHeader, StatusDot, nodeTone } from "@/components/common";
+import { Skeleton } from "@/components/ui/misc";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { CopyButton, ErrorBanner } from "@/components/common";
 import { confirm } from "@/components/confirm";
-import { splitHostPort } from "@/lib/ruleForm";
+import { Toolbar, th } from "@/views/system/kit";
+import { InstallDialog, type InstallTarget } from "@/views/nodes/InstallDialog";
+import { NodeRow } from "@/views/nodes/NodeRow";
+import { COLUMNS, saveNode, sortValue, type SortKey } from "@/views/nodes/shared";
 
-type Panel = { kind: "install"; node: { name: string; key: string }; fresh?: boolean } | { kind: "key"; name: string; key: string; regenerated?: boolean };
+const dialogClass = "max-w-md gap-4 rounded-md p-4";
 
-function NodeCard({ n, tlsReady, onInstall, onShowKey, onRegen, onDelete, onEdit }: {
-  n: NodeInfo; tlsReady: boolean; onInstall: () => void; onShowKey: () => void; onRegen: () => void; onDelete: () => void; onEdit: () => void;
-}) {
-  const m = n.report?.machine || {};
-  const memUsed = m.mem_total ? m.mem_total - (m.mem_avail || 0) : 0;
-  const tone = nodeTone(n);
-  const reported = !!n.report?.at;
+function EditDialog({ node, onClose, onSaved }: { node: NodeInfo; onClose: () => void; onSaved: () => void }) {
+  const [f, setF] = useState({ name: node.name, address: node.address || "", tunnelPort: node.tunnel_port ? String(node.tunnel_port) : "" });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const set = (patch: Partial<typeof f>) => { setF({ ...f, ...patch }); setError(""); };
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true); setError("");
+    try { await saveNode(node, f); toast.success(`${f.name.trim()} 已保存`); onSaved(); } catch (err) { setError(errMsg(err)); setSaving(false); }
+  };
+  const row = "grid grid-cols-[88px_minmax(0,1fr)] items-center gap-2";
   return (
-    <Card className="flex flex-col">
-      <div className="flex items-start gap-3 p-5 pb-4">
-        <div className="relative grid h-10 w-10 shrink-0 place-items-center rounded-lg border bg-muted/50">
-          <Server className="h-[18px] w-[18px] text-muted-foreground" />
-          <StatusDot tone={tone} live={n.online && !n.deleting} className="absolute -right-0.5 -top-0.5 ring-2 ring-card" />
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <span className="truncate font-semibold">{n.name}</span>
-            <span className="font-mono text-[11px] text-muted-foreground">#{n.id}</span>
-          </div>
-          <div className="mt-1 flex flex-wrap items-center gap-1.5">
-            {n.deleting ? <Badge variant="warning">清理中{n.online ? "" : " · 等待上线"}</Badge>
-              : n.online ? <Badge variant="success">在线</Badge> : <Badge variant="destructive">离线</Badge>}
-            <Badge variant="secondary">{n.rule_count} 条转发</Badge>
-            {!!n.tunnel_port && <Badge variant="secondary">隧道出口 :{n.tunnel_port}</Badge>}
-          </div>
-          <button type="button" onClick={onEdit} className="mt-1.5 flex max-w-full items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground">
-            <Globe className="h-3 w-3 shrink-0" />
-            {n.address ? <span className="truncate font-mono">{n.address}</span> : <span className="italic">未设置入口地址</span>}
-          </button>
-        </div>
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button size="icon-sm" variant="ghost" className="-mr-2 -mt-1 text-muted-foreground"><MoreHorizontal /><span className="sr-only">更多</span></Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-40">
-            <DropdownMenuItem disabled={n.deleting} onSelect={onEdit}><Pencil />编辑节点</DropdownMenuItem>
-            <DropdownMenuItem disabled={!n.key || !tlsReady} onSelect={onInstall}><Terminal />安装命令</DropdownMenuItem>
-            <DropdownMenuItem disabled={!n.key} onSelect={onShowKey}><KeyRound />查看密钥</DropdownMenuItem>
-            <DropdownMenuItem disabled={n.deleting} onSelect={onRegen}><RotateCcw />重置密钥</DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem destructive disabled={n.deleting} onSelect={onDelete}><Trash2 />删除节点</DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </div>
-
-      <div className="flex-1 space-y-3 px-5 pb-4 text-[13px]">
-        {reported ? <>
-          <div>
-            <div className="mb-1.5 flex items-center justify-between"><span className="flex items-center gap-2 text-muted-foreground"><HardDrive className="h-3.5 w-3.5" />内存</span><span className="tabular text-xs">{fmtBytes(memUsed)} / {fmtBytes(m.mem_total)}</span></div>
-            <Meter value={m.mem_total ? (memUsed / m.mem_total) * 100 : 0} />
-          </div>
-          <div className="flex items-center justify-between"><span className="flex items-center gap-2 text-muted-foreground"><Cpu className="h-3.5 w-3.5" />CPU · 负载</span><span className="tabular text-xs">{m.cpu_cores ?? "?"} 核 · {m.load_avg?.split(" ")[0] || "-"}</span></div>
-          <div className="flex items-center justify-between gap-3"><span className="flex shrink-0 items-center gap-2 text-muted-foreground"><Box className="h-3.5 w-3.5" />系统</span><span className="truncate text-xs">{m.os || "-"}</span></div>
-          <div className="flex items-center justify-between gap-3"><span className="flex shrink-0 items-center gap-2 text-muted-foreground"><Terminal className="h-3.5 w-3.5" />tcp_pool</span><span className="truncate font-mono text-[11px]">{(n.report.tcp_pool || "未上报").split("(")[0]}</span></div>
-        </> : (
-          <div className="flex h-full min-h-24 flex-col items-center justify-center gap-1 rounded-lg border border-dashed text-center">
-            <span className="text-xs font-medium">等待节点首次上报</span>
-            <span className="text-[11px] text-muted-foreground">在被控机执行安装命令后自动上线</span>
-          </div>
-        )}
-      </div>
-
-      <div className="flex items-center justify-between gap-2 border-t px-5 py-3">
-        <Tooltip content={n.last_seen ? escTime(n.last_seen) : undefined}>
-          <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><Clock className="h-3.5 w-3.5" />{n.last_seen ? `心跳 ${fmtRelative(n.last_seen)}` : "从未连接"}</span>
-        </Tooltip>
-        <Button size="xs" variant={reported && !n.deleting ? "ghost" : "outline"} disabled={!n.key || !tlsReady} onClick={onInstall}>
-          <Terminal />{n.deleting ? "升级以完成清理" : "安装命令"}
-        </Button>
-      </div>
-    </Card>
+    <Dialog open onOpenChange={(v) => !v && onClose()}>
+      <DialogContent className={dialogClass}>
+        <DialogHeader><DialogTitle className="text-sm">编辑节点 · {node.name} <span className="font-mono text-xs font-normal text-muted-foreground">#{node.id}</span></DialogTitle><DialogDescription className="sr-only">名称、入口地址、隧道出口端口</DialogDescription></DialogHeader>
+        <form id="node-edit-form" onSubmit={submit} className="space-y-2">
+          <div className={row}><Label htmlFor="ne-name" className="text-xs">名称</Label><Input id="ne-name" className="h-8 text-[13px]" autoFocus value={f.name} maxLength={64} required onChange={(e) => set({ name: e.target.value })} /></div>
+          <div className={row}><Label htmlFor="ne-addr" className="text-xs">入口地址</Label><Input id="ne-addr" className="h-8 font-mono text-[13px]" value={f.address} placeholder="203.0.113.1 / hk.example.com" onChange={(e) => set({ address: e.target.value })} /></div>
+          <div className={row}><Label htmlFor="ne-tunnel" className="text-xs">隧道出口端口</Label><Input id="ne-tunnel" className="h-8 font-mono text-[13px]" inputMode="numeric" value={f.tunnelPort} placeholder="空=关闭，如 8443" onChange={(e) => set({ tunnelPort: e.target.value })} /></div>
+          {!node.tunnel_ready && <p className="text-xs text-warning">TLS 隧道未就绪：未上报证书，或客户端版本不支持</p>}
+          {!!node.tunnel_port && <p className="text-xs text-muted-foreground">改地址或端口后，引用此出口的隧道会重连</p>}
+          {error && <p role="alert" className="break-words text-xs text-destructive">{error}</p>}
+        </form>
+        <DialogFooter>
+          <Button size="sm" variant="outline" onClick={onClose}>取消</Button>
+          <Button size="sm" type="submit" form="node-edit-form" disabled={saving || !f.name.trim()}>{saving && <Loader2 className="animate-spin" />}保存</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
 export function Nodes() {
+  const [initial] = useState(readHashParams);
+  const [q, setQ] = useState(initial.get("q") || "");
+  const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>(() => {
+    const [k, d] = (initial.get("sort") || "").split(".");
+    return { key: COLUMNS.find(([c]) => c === k)?.[0] ?? "id", desc: d === "desc" };
+  });
+  const [expanded, setExpanded] = useState<Set<number>>(new Set());
   const [addOpen, setAddOpen] = useState(false);
   const [name, setName] = useState("");
   const [adding, setAdding] = useState(false);
-  const [panel, setPanel] = useState<Panel | null>(null);
-  const [tlsMode, setTLSMode] = useState<TLSMode>("auto");
-  const [source, setSource] = useState<InstallSource>("panel");
-  const [installInfo, setInstallInfo] = useState<InstallInfo | null>(null);
-  const [edit, setEdit] = useState<{ id: number; name: string; address: string; tunnelPort: string; tunnelReady: boolean } | null>(null);
-  const [savingEdit, setSavingEdit] = useState(false);
+  const [install, setInstall] = useState<InstallTarget | null>(null);
+  const [keyNode, setKeyNode] = useState<NodeInfo | null>(null);
+  const [edit, setEdit] = useState<NodeInfo | null>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+
   const request = useCallback(async (signal: AbortSignal) => {
     const [nodeData, tls] = await Promise.all([
       api<{ nodes: NodeInfo[] }>("/api/nodes", { signal }),
@@ -115,54 +79,47 @@ export function Nodes() {
   const { data, error, reload } = usePolling(request);
   const nodes = data?.nodes ?? null;
   const tls = data?.tls ?? null;
-  const online = nodes?.filter((n) => n.online).length ?? 0;
 
-  const showInstall = (node: { name: string; key: string }, fresh = false) => { setTLSMode("auto"); setSource("panel"); setInstallInfo(null); setPanel({ kind: "install", node, fresh });
-    api<InstallInfo>("/api/nodes/install").then(setInstallInfo)
-      .catch((e) => setInstallInfo({ script_sha256: "", clients: {}, error: errMsg(e) }));
-  };
-  const panelReady = panelInstallReady(installInfo);
-  const effectiveSource: InstallSource = installInfo && !panelReady ? "github" : source;
+  useEffect(() => { writeHashParams({ q: q.trim(), sort: sort.key === "id" && !sort.desc ? null : `${sort.key}.${sort.desc ? "desc" : "asc"}` }); }, [q, sort]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || (e.target as HTMLElement).closest("input,textarea,select,[contenteditable],[role=dialog]")) return;
+      e.preventDefault(); searchRef.current?.focus();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
-  let command = "";
-  let commandError = "";
-  if (panel?.kind === "install") {
-    try { command = nodeInstallCommand(location.origin, panel.node.key, tls, tlsMode, effectiveSource, installInfo); }
-    catch (e) { commandError = errMsg(e); }
-  }
+  const rows = useMemo(() => {
+    const key = q.trim().toLowerCase();
+    return (nodes || [])
+      .filter((n) => !key || [n.name, `#${n.id}`, n.address, n.report?.machine?.hostname, n.report?.machine?.os, n.report?.panel, n.report?.tcp_pool].some((v) => v?.toLowerCase().includes(key)))
+      .sort((a, b) => {
+        const x = sortValue(a, sort.key), y = sortValue(b, sort.key);
+        const c = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y), "zh-CN", { numeric: true });
+        return (sort.desc ? -c : c) || a.id - b.id;
+      });
+  }, [nodes, q, sort]);
+
+  const toggle = (id: number) => setExpanded((prev) => { const next = new Set(prev); if (!next.delete(id)) next.add(id); return next; });
 
   const addNode = async (e: React.FormEvent) => {
     e.preventDefault();
     setAdding(true);
     try {
-      const d = await api<{ node: { key: string; name: string } }>("/api/nodes", { body: { name: name.trim() } });
+      const d = await api<{ node: { id: number; key: string; name: string } }>("/api/nodes", { body: { name: name.trim() } });
       setAddOpen(false); setName(""); reload();
-      showInstall(d.node, true);
+      setInstall({ node: d.node, reason: "new" });
     } catch (err) { toast.error(errMsg(err)); } finally { setAdding(false); }
   };
 
-  const saveEdit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!edit) return;
-    // 粘贴了 host:port 或 https://host 时只保留主机部分
-    let address = edit.address.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").replace(/\/.*$/, "");
-    address = splitHostPort(address)?.host ?? address;
-    setSavingEdit(true);
-    try {
-      const tp = edit.tunnelPort.trim();
-      if (tp && !(/^\d+$/.test(tp) && +tp >= 1 && +tp <= 65535)) { toast.error("隧道端口需在 1-65535，留空表示不当出口"); return; }
-      if (tp && !address) { toast.error("当隧道出口需要先填入口地址"); return; }
-      await api(`/api/nodes/${edit.id}`, { method: "PUT", body: { name: edit.name.trim(), address, tunnel_port: tp ? Number(tp) : 0 } });
-      toast.success(`已保存节点 ${edit.name.trim()}`);
-      setEdit(null); reload();
-    } catch (err) { toast.error(errMsg(err)); } finally { setSavingEdit(false); }
-  };
-
   const regen = async (n: NodeInfo) => {
-    if (!(await confirm({ title: `重置 ${n.name} 的密钥？`, description: "旧密钥立即失效。节点上已有的转发保持不变，但需要用新密钥更新节点配置并重启服务后才能继续同步。", confirmText: "重置密钥", destructive: true }))) return;
+    if (!(await confirm({ title: `重置 ${n.name} 的密钥？`, description: "旧密钥立即失效，现有转发保持运行。节点换上新密钥并重启服务前无法同步。", confirmText: "重置密钥", destructive: true }))) return;
     try {
       const d = await api<{ key: string }>(`/api/nodes/${n.id}/key`, { method: "POST" });
-      setPanel({ kind: "key", name: n.name, key: d.key, regenerated: true });
+      // 重置之后再取一次心跳时间做基线，避免把旧密钥的最后一次心跳当成已重连
+      const since = await api<{ nodes: NodeInfo[] }>("/api/nodes").then((r) => r.nodes.find((x) => x.id === n.id)?.last_seen ?? null, () => null);
+      setInstall({ node: { id: n.id, name: n.name, key: d.key }, reason: "rekey", since });
       reload();
     } catch (e) { toast.error(errMsg(e)); }
   };
@@ -170,171 +127,91 @@ export function Nodes() {
   const del = async (n: NodeInfo) => {
     if (!(await confirm({
       title: `删除节点 ${n.name}？`,
-      description: `其名下 ${n.rule_count} 条转发规则会一并删除。\n节点确认清理完成后才会真正移除；离线节点需等待重新上线，旧版节点需先升级到 v1.1.0。`,
+      description: `同时删除其 ${n.rule_count} 条规则。节点确认清理后才移除；离线节点等上线，低于 v1.1.0 需先升级。`,
       confirmText: "删除节点", destructive: true,
     }))) return;
     try {
       const result = await api<{ pending?: boolean }>(`/api/nodes/${n.id}`, { method: "DELETE" });
-      toast.success(result.pending ? `正在清理节点 ${n.name}，等待节点确认` : `已删除节点 ${n.name}`);
+      toast.success(result.pending ? `${n.name} 清理中，等待节点确认` : `${n.name} 已删除`);
       reload();
     } catch (e) { toast.error(errMsg(e)); }
   };
 
+  const online = nodes?.filter((n) => n.online).length ?? 0;
+  const deleting = nodes?.filter((n) => n.deleting).length ?? 0;
+  const addButton = <Button size="sm" className="h-7 max-sm:h-8" disabled={!tls} onClick={() => setAddOpen(true)}><Plus />添加节点</Button>;
+
   return (
     <div>
-      <PageHeader
-        title="节点"
-        description="主控统一下发转发配置；被控节点出站轮询（约 5 秒），无需开放入站端口，可以部署在 NAT 之后。"
-        actions={<Button size="sm" disabled={!tls} onClick={() => setAddOpen(true)}><Plus />添加节点</Button>}
-      >
-        {nodes && nodes.length > 0 && (
-          <div className="mt-3 flex items-center gap-4 text-xs text-muted-foreground">
-            <span className="flex items-center gap-1.5"><StatusDot tone="success" />{online} 在线</span>
-            <span className="flex items-center gap-1.5"><StatusDot tone="destructive" />{nodes.length - online} 离线</span>
-          </div>
-        )}
-      </PageHeader>
+      <Toolbar title="节点" meta={nodes && <>
+        <span><b className="font-medium text-success">{online}</b> 在线</span>
+        <span><b className={cn("font-medium", nodes.length > online && "text-destructive")}>{nodes.length - online}</b> 离线</span>
+        {deleting > 0 && <span className="text-warning">{deleting} 清理中</span>}
+        <span>{nodes.reduce((s, n) => s + n.rule_count, 0)} 规则</span>
+        <span>{nodes.filter((n) => n.tunnel_port).length} 隧道出口</span>
+      </>}>
+        <Input ref={searchRef} aria-label="搜索节点" placeholder="搜索  /" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape") { setQ(""); e.currentTarget.blur(); } }} className="h-7 w-44 px-2 text-xs shadow-none max-sm:h-8" />
+        {addButton}
+      </Toolbar>
       <ErrorBanner message={error} />
 
-      {nodes === null ? (
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-64 rounded-xl" />)}</div>
-      ) : nodes.length === 0 ? (
-        <Card>
-          <EmptyState
-            icon={Server}
-            title="还没有被控节点"
-            description="添加节点会生成一个密钥和一键安装命令，在被控机上以 root 执行即可接管该机器的转发。"
-            action={<Button size="sm" disabled={!tls} onClick={() => setAddOpen(true)}><Plus />添加第一个节点</Button>}
-          />
-        </Card>
-      ) : (
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {nodes.map((n) => (
-            <NodeCard
-              key={n.id} n={n} tlsReady={!!tls}
-              onInstall={() => showInstall({ name: n.name, key: n.key! })}
-              onShowKey={() => setPanel({ kind: "key", name: n.name, key: n.key || "" })}
-              onRegen={() => regen(n)}
-              onDelete={() => del(n)}
-              onEdit={() => setEdit({ id: n.id, name: n.name, address: n.address || "", tunnelPort: n.tunnel_port ? String(n.tunnel_port) : "", tunnelReady: !!n.tunnel_ready })}
-            />
-          ))}
-        </div>
-      )}
+      <div className="overflow-hidden rounded-md border bg-card">
+        <Table>
+          <TableHeader className="bg-muted">
+            <TableRow className="hover:bg-transparent">
+              {COLUMNS.map(([k, label]) => {
+                const active = sort.key === k;
+                const Icon = sort.desc ? ArrowDown : ArrowUp;
+                return (
+                  <TableHead key={k} aria-sort={active ? (sort.desc ? "descending" : "ascending") : undefined} className={cn(th, k === "name" && "sticky left-0 z-10 bg-muted pl-7", k === "rules" && "text-right")}>
+                    <button type="button" onClick={() => setSort({ key: k, desc: active && !sort.desc })} className={cn("inline-flex items-center gap-0.5 rounded hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60", active && "text-foreground")}>
+                      {label}{active && <Icon className="h-3 w-3" />}
+                    </button>
+                  </TableHead>
+                );
+              })}
+              <TableHead className={cn(th, "pr-3 text-right")}>操作</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {!nodes && [0, 1, 2, 3].map((i) => <TableRow key={i}><TableCell colSpan={COLUMNS.length + 1} className="px-2 py-1.5"><Skeleton className="h-5" /></TableCell></TableRow>)}
+            {nodes && rows.length === 0 && <TableRow className="hover:bg-transparent"><TableCell colSpan={COLUMNS.length + 1} className="h-24 text-center text-xs text-muted-foreground">{nodes.length ? "无匹配节点" : <span className="inline-flex items-center gap-3">无节点{addButton}</span>}</TableCell></TableRow>}
+            {rows.map((n) => (
+              <NodeRow
+                key={n.id} n={n} open={expanded.has(n.id)} onToggle={() => toggle(n.id)}
+                onInstall={() => setInstall({ node: { id: n.id, name: n.name, key: n.key! }, reason: n.deleting ? "cleanup" : undefined })}
+                onEdit={() => setEdit(n)} onKey={() => setKeyNode(n)} onRegen={() => regen(n)} onDelete={() => del(n)}
+                onSaved={(what) => { toast.success(`${n.name} ${what}已保存`); reload(); }}
+              />
+            ))}
+          </TableBody>
+        </Table>
+      </div>
 
       <Dialog open={addOpen} onOpenChange={setAddOpen}>
-        <DialogContent className="max-w-sm">
-          <DialogHeader>
-            <DialogTitle>添加节点</DialogTitle>
-            <DialogDescription>创建后会生成节点密钥与安装命令。</DialogDescription>
-          </DialogHeader>
-          <form id="node-form" onSubmit={addNode} className="space-y-2">
-            <Label htmlFor="node-name">节点名称</Label>
-            <Input id="node-name" autoFocus value={name} placeholder="如 HK-line1" maxLength={64} onChange={(e) => setName(e.target.value)} required />
-            <p className="text-xs text-muted-foreground">1-64 个字符，便于识别线路即可</p>
+        <DialogContent className={dialogClass}>
+          <DialogHeader><DialogTitle className="text-sm">添加节点</DialogTitle><DialogDescription className="sr-only">创建后生成密钥与安装命令</DialogDescription></DialogHeader>
+          <form id="node-form" onSubmit={addNode} className="grid grid-cols-[88px_minmax(0,1fr)] items-center gap-2">
+            <Label htmlFor="node-name" className="text-xs">名称</Label>
+            <Input id="node-name" className="h-8 text-[13px]" autoFocus value={name} placeholder="HK-line1" maxLength={64} onChange={(e) => setName(e.target.value)} required />
           </form>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setAddOpen(false)}>取消</Button>
-            <Button type="submit" form="node-form" disabled={adding || !name.trim()}>{adding && <Loader2 className="animate-spin" />}创建并生成密钥</Button>
+            <Button size="sm" variant="outline" onClick={() => setAddOpen(false)}>取消</Button>
+            <Button size="sm" type="submit" form="node-form" disabled={adding || !name.trim()}>{adding && <Loader2 className="animate-spin" />}创建</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
-      <Dialog open={!!edit} onOpenChange={(v) => !v && setEdit(null)}>
-        <DialogContent className="max-w-sm">
-          <DialogHeader>
-            <DialogTitle>编辑节点</DialogTitle>
-            <DialogDescription>改名不影响节点上的转发和密钥。</DialogDescription>
-          </DialogHeader>
-          {edit && (
-            <form id="node-edit-form" onSubmit={saveEdit} className="space-y-4">
-              <div className="space-y-2">
-                <Label htmlFor="node-edit-name">节点名称</Label>
-                <Input id="node-edit-name" autoFocus value={edit.name} maxLength={64} onChange={(e) => setEdit({ ...edit, name: e.target.value })} required />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="node-edit-addr">入口地址</Label>
-                <Input id="node-edit-addr" className="font-mono" value={edit.address} placeholder="203.0.113.1 或 hk.example.com" onChange={(e) => setEdit({ ...edit, address: e.target.value })} />
-                <p className="text-xs text-muted-foreground">用户连这台中转用的公网 IP 或域名。填了以后，转发规则页点端口就能复制完整入口。</p>
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="node-edit-tunnel">TLS 隧道出口端口</Label>
-                <Input id="node-edit-tunnel" className="font-mono" inputMode="numeric" value={edit.tunnelPort} placeholder="留空表示不当出口，如 8443" onChange={(e) => setEdit({ ...edit, tunnelPort: e.target.value })} />
-                <p className="text-xs text-muted-foreground">
-                  填了以后，其他节点的转发规则可以选这台机器当 TLS 隧道出口。中转节点按上面的入口地址和这个端口连过来，需要在防火墙放行该 TCP 端口。
-                  {!edit.tunnelReady && " 这个节点还没上报隧道证书，需要先升级到支持 TLS 隧道的版本。"}
-                </p>
-              </div>
-            </form>
-          )}
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setEdit(null)}>取消</Button>
-            <Button type="submit" form="node-edit-form" disabled={savingEdit || !edit?.name.trim()}>{savingEdit && <Loader2 className="animate-spin" />}保存</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {edit && <EditDialog key={edit.id} node={edit} onClose={() => setEdit(null)} onSaved={() => { setEdit(null); reload(); }} />}
+      {install && <InstallDialog key={`${install.node.id}-${install.node.key}`} target={install} tls={tls} live={nodes?.find((n) => n.id === install.node.id)} onClose={() => setInstall(null)} />}
 
-      <Dialog open={panel?.kind === "install"} onOpenChange={(v) => !v && setPanel(null)}>
-        <DialogContent className="max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>{panel?.kind === "install" && (panel.fresh ? `节点 ${panel.node.name} 已创建` : `安装命令 · ${panel.node.name}`)}</DialogTitle>
-            <DialogDescription>在被控机上以 root 身份执行以下命令，完成后节点会自动上线。</DialogDescription>
-          </DialogHeader>
-          <div className="space-y-2">
-            <Label>安装脚本和程序的来源</Label>
-            <Select value={effectiveSource} onValueChange={(v) => setSource(v as InstallSource)}>
-              <SelectTrigger><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="panel" disabled={!!installInfo && !panelReady}>本面板提供（推荐，节点不用连 GitHub）</SelectItem>
-                <SelectItem value="github">GitHub（国内 IP 自动走镜像）</SelectItem>
-              </SelectContent>
-            </Select>
-            <p className="text-xs text-muted-foreground">
-              {installInfo && !panelReady ? `面板暂时提供不了安装文件，已改用 GitHub：${installInfo.error || "未知原因"}` : "选本面板时，只有从面板下载失败才会改用 GitHub。"}
-            </p>
+      <Dialog open={!!keyNode} onOpenChange={(v) => !v && setKeyNode(null)}>
+        <DialogContent className={dialogClass}>
+          <DialogHeader><DialogTitle className="text-sm">节点密钥 · {keyNode?.name}</DialogTitle><DialogDescription className="sr-only">节点同步凭据</DialogDescription></DialogHeader>
+          <div className="flex items-center gap-1 rounded-md border bg-muted/40 p-1 pl-2.5">
+            <code className="min-w-0 flex-1 break-all font-mono text-xs">{keyNode?.key}</code>
+            {keyNode?.key && <CopyButton text={keyNode.key} />}
           </div>
-          {location.protocol === "https:" && (
-            <div className="space-y-2">
-              <Label>节点连接主控时的证书校验</Label>
-              <Select value={tlsMode} onValueChange={(v) => setTLSMode(v as TLSMode)}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="auto">自动（{tls?.pin_recommended ? "固定自签证书指纹" : "公共 CA 校验"}）</SelectItem>
-                  <SelectItem value="public">公共证书 / Cloudflare / HTTPS 反代</SelectItem>
-                  <SelectItem value="pin" disabled={!tls?.fingerprint}>直连主控自签证书（固定指纹）</SelectItem>
-                </SelectContent>
-              </Select>
-              <p className="text-xs text-muted-foreground">域名前有 HTTPS 反向代理时请选公共证书校验；仅在直连主控时固定源站指纹。</p>
-            </div>
-          )}
-          {commandError ? <p className="rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-[13px] text-destructive">{commandError}</p> : !installInfo && source === "panel" ? <Skeleton className="h-40 rounded-lg" /> : <CodeBlock code={command} />}
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setPanel(null)}>完成</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={panel?.kind === "key"} onOpenChange={(v) => !v && setPanel(null)}>
-        <DialogContent className="max-w-lg">
-          <DialogHeader>
-            <DialogTitle>{panel?.kind === "key" && (panel.regenerated ? `${panel.name} 的新密钥` : `节点密钥 · ${panel.name}`)}</DialogTitle>
-            <DialogDescription>密钥等同于节点的登录凭据，请勿泄露。</DialogDescription>
-          </DialogHeader>
-          {panel?.kind === "key" && (
-            <>
-              <div className="flex items-center gap-2 rounded-lg border bg-muted/40 p-1 pl-3">
-                <code className="min-w-0 flex-1 break-all font-mono text-[13px]">{panel.key || "（仅管理员可见）"}</code>
-                {panel.key && <CopyButton text={panel.key} />}
-              </div>
-              {panel.regenerated && (
-                <div className="flex gap-2.5 rounded-lg border border-warning/30 bg-warning/5 p-3 text-[13px]">
-                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
-                  <span>旧密钥已失效，节点现有转发保持不变。请用新密钥更新该节点的配置后重启服务，节点才能继续同步。</span>
-                </div>
-              )}
-            </>
-          )}
-          <DialogFooter><Button variant="outline" onClick={() => setPanel(null)}>关闭</Button></DialogFooter>
         </DialogContent>
       </Dialog>
     </div>

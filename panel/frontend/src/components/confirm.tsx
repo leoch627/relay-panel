@@ -21,7 +21,7 @@ export function ConfirmHost() {
   return (
     <AlertDialog open={!!cur} onOpenChange={(open) => { if (!open) close(false); }}>
       <AlertDialogContent>
-        <div className="space-y-2">
+        <div className="space-y-1">
           <AlertDialogTitle>{cur?.title}</AlertDialogTitle>
           {cur?.description && <AlertDialogDescription>{cur.description}</AlertDialogDescription>}
           {!cur?.description && <AlertDialogDescription className="sr-only">{cur?.title}</AlertDialogDescription>}

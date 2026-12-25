@@ -30,7 +30,7 @@
     --ring: 243 75% 59%;
     --chart-1: 243 75% 59%;
     --chart-2: 170 72% 38%;
-    --radius: 0.75rem;
+    --radius: 0.5rem;
   }
 
   .dark {
@@ -67,7 +67,7 @@
   html { color-scheme: light; }
   html.dark { color-scheme: dark; }
   body {
-    @apply bg-background text-foreground antialiased;
+    @apply bg-background text-foreground antialiased text-[13px];
     font-feature-settings: "cv11", "ss01";
   }
   html, body, #root { min-height: 100%; }
