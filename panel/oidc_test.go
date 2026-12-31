@@ -181,10 +181,16 @@ func TestOIDCStateBinding(t *testing.T) {
 	expectOIDCError(t, oidcGet(mux, callbackURL(q), other), oidcErrState) // 别人的 Cookie
 
 	flow, q = op.start(mux)
-	f := a.oidc.flows[flow.Value]
-	f.expires = time.Now().Add(-time.Second)
-	a.oidc.flows[flow.Value] = f
-	expectOIDCError(t, oidcGet(mux, callbackURL(q), flow), oidcErrState)
+	f, ok := a.oidc.open(flow.Value)
+	if !ok {
+		t.Fatal("流程 Cookie 解不开")
+	}
+	f.Expires = time.Now().Add(-time.Second).Unix()
+	expired, err := a.oidc.seal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectOIDCError(t, oidcGet(mux, callbackURL(q), &http.Cookie{Name: oidcCookieName, Value: expired}), oidcErrState)
 	if op.tokenHits != 0 {
 		t.Fatal("state 未通过时不应请求令牌端点")
 	}
@@ -318,15 +324,89 @@ func TestOIDCOff(t *testing.T) {
 	}
 }
 
-func TestOIDCFlowTableBounded(t *testing.T) {
-	o := newOIDC(oidcConfig{}, nil)
-	for range oidcFlowMax + 10 {
-		if _, _, err := o.begin(); err != nil {
-			t.Fatal(err)
+// 匿名反复发起登录不能占用内存，也不能挤掉别人进行中的登录。
+func TestOIDCAnonymousStartsDoNotEvictLogin(t *testing.T) {
+	op := newFakeOP(t)
+	a, mux := oidcTestAPI(t, op)
+	flow, q := op.start(mux)
+	for range oidcUsedMax + 10 {
+		if resp := oidcGet(mux, "/api/oidc/login"); findCookie(resp, oidcCookieName) == nil {
+			t.Fatalf("login: HTTP %d", resp.StatusCode)
 		}
 	}
-	if len(o.flows) > oidcFlowMax {
-		t.Fatalf("flows = %d", len(o.flows))
+	// 没有 Cookie 或 Cookie 是伪造的回调也不留记录
+	oidcGet(mux, callbackURL(q))
+	oidcGet(mux, callbackURL(q), &http.Cookie{Name: oidcCookieName, Value: "forged"})
+	if n := len(a.oidc.used); n != 0 {
+		t.Fatalf("匿名请求留下了 %d 条记录", n)
+	}
+	if resp := oidcGet(mux, callbackURL(q), flow); findCookie(resp, "panel_session") == nil {
+		t.Fatalf("先发起的登录被挤掉: %q", resp.Header.Get("Location"))
+	}
+}
+
+func TestOIDCFlowCookieSealed(t *testing.T) {
+	o := newOIDC(oidcConfig{}, nil)
+	value, flow, err := o.begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{flow.State, flow.Nonce, flow.Verifier} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatal("Cookie 里能看到明文")
+		}
+	}
+	for i := range raw {
+		bad := slices.Clone(raw)
+		bad[i] ^= 1
+		if _, ok := o.take(base64.RawURLEncoding.EncodeToString(bad)); ok {
+			t.Fatalf("改动第 %d 字节后仍被接受", i)
+		}
+	}
+	for _, bad := range []string{"", "!", "AAAA"} {
+		if _, ok := o.take(bad); ok {
+			t.Fatalf("接受了无效 Cookie %q", bad)
+		}
+	}
+	if _, ok := newOIDC(oidcConfig{}, nil).take(value); ok {
+		t.Fatal("其他进程的 Cookie 不应被接受")
+	}
+	if got, ok := o.take(value); !ok || got != flow {
+		t.Fatal("原 Cookie 应仍可用")
+	}
+	if _, ok := o.take(value); ok {
+		t.Fatal("同一个 Cookie 用了两次")
+	}
+}
+
+func TestOIDCUsedStatesBounded(t *testing.T) {
+	o := newOIDC(oidcConfig{}, nil)
+	take := func() {
+		t.Helper()
+		value, _, err := o.begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := o.take(value); !ok {
+			t.Fatal("新登录被拒绝")
+		}
+	}
+	for range oidcUsedMax + 10 {
+		take()
+	}
+	if len(o.used) != oidcUsedMax {
+		t.Fatalf("used = %d, want %d", len(o.used), oidcUsedMax)
+	}
+	for state := range o.used {
+		o.used[state] = time.Now().Add(-time.Second).Unix()
+	}
+	take()
+	if len(o.used) != 1 {
+		t.Fatalf("过期记录没有清理: %d", len(o.used))
 	}
 }
 
