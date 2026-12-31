@@ -32,6 +32,7 @@ type API struct {
 	updater *Updater
 	alerter *Alerter
 	clients *ClientStore
+	oidc    *OIDC // 未启用 SSO 时为 nil
 	// autoNodeUpgrade：节点上报的版本低于主控时，自动下发升级到主控当前版本（PANEL_NODE_AUTO_UPGRADE=0 关闭）
 	autoNodeUpgrade bool
 }
@@ -117,18 +118,25 @@ func (a *API) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	//反代/CDN 场景：直连 TLS 或 X-Forwarded-Proto=https 时标记 Secure
-	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	setSessionCookie(w, r, token)
+	writeJSON(w, 200, map[string]any{"user": publicUser(u)})
+}
+
+// requestIsHTTPS 兼容反代/CDN 场景：直连 TLS 或 X-Forwarded-Proto=https 都算 https。
+func requestIsHTTPS(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     "panel_session",
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   secure,
+		Secure:   requestIsHTTPS(r),
 		MaxAge:   7 * 24 * 3600,
 	})
-	writeJSON(w, 200, map[string]any{"user": publicUser(u)})
 }
 
 // loginClientIP 返回登录限流使用的客户端地址。直连对端是本机或内网地址时
@@ -926,6 +934,11 @@ func (a *API) handleApplyTuning(w http.ResponseWriter, r *http.Request) {
 func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/login", a.handleLogin)
 	mux.HandleFunc("POST /api/logout", a.handleLogout)
+	mux.HandleFunc("GET /api/oidc/status", a.handleOIDCStatus)
+	if a.oidc != nil {
+		mux.HandleFunc("GET /api/oidc/login", a.handleOIDCLogin)
+		mux.HandleFunc("GET "+oidcCallbackPath, a.handleOIDCCallback)
+	}
 	mux.HandleFunc("GET /api/me", a.handleMe)
 	mux.HandleFunc("GET /api/overview", a.handleOverview)
 	mux.HandleFunc("GET /api/rules", a.handleRulesList)

@@ -160,6 +160,22 @@ UDP-only 的测活使用同端口 TCP 连接作为参考，不能据此证明 UD
 - 主控连不上 `api.telegram.org` 时，可在服务环境里设置 `HTTPS_PROXY`，或把 API 地址换成自己的反代（公网上的必须是 https）。
 - 设置与告警状态存在 `/etc/relay-panel/alerts.json`（权限 600，Token 为明文，备份时注意）。旧版本会忽略这个文件，可以放心降级。只改主控，节点无需升级。
 
+## SSO 登录（OIDC）
+
+可选，与密码登录并存。在 `/etc/relay-panel/panel.env` 里设置以下变量并重启面板，登录页就会出现「SSO 登录」：
+
+| 变量 | 说明 |
+| --- | --- |
+| `OIDC_ISSUER` | 身份提供方地址，必须是 https，且与其发现文档里的 `issuer` 完全一致（包括结尾有没有 `/`） |
+| `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | 客户端 ID 与密钥（`client_secret_basic`） |
+| `OIDC_REDIRECT_URL` | 完整回调地址，如 `https://面板域名/api/oidc/callback`；要从同一个域名打开面板 |
+| `OIDC_ALLOWED_USERS` | 允许登录的 `preferred_username`，逗号分隔，区分大小写 |
+| `OIDC_LOCAL_USER` | 可选，SSO 登录后使用的面板用户；默认是唯一的管理员，有多个管理员时必须设置 |
+
+- 前五项缺任何一项都不启用，日志会写明缺哪个。身份提供方不可用时密码登录不受影响。
+- 身份提供方一侧：授权码流程，PKCE `S256`，scope 为 `openid profile`。
+- 退出面板只结束面板会话，不会退出身份提供方。只改主控，节点无需升级。
+
 ## 构建与验证
 
 ```bash

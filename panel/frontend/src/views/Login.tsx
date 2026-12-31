@@ -1,4 +1,4 @@
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import { Eye, EyeOff, Loader2, Moon, Sun } from "lucide-react";
 import { api, errMsg, type User } from "@/api";
 import type { ThemeApi } from "@/lib/theme";
@@ -7,12 +7,17 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 
-export function Login({ onLogin, theme }: { onLogin: (u: User, version: string) => void; theme: ThemeApi }) {
+export function Login({ onLogin, theme, initialError }: { onLogin: (u: User, version: string) => void; theme: ThemeApi; initialError: string }) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [show, setShow] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState(initialError);
+  const [oidc, setOidc] = useState(false);
+
+  useEffect(() => {
+    api<{ oidc: boolean }>("/api/oidc/status").then((d) => setOidc(d.oidc === true)).catch(() => {});
+  }, []);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -56,6 +61,7 @@ export function Login({ onLogin, theme }: { onLogin: (u: User, version: string) 
           </div>
           {error && <p role="alert" className="break-words text-xs text-destructive">{error}</p>}
           <Button type="submit" className="w-full" disabled={loading}>{loading && <Loader2 className="animate-spin" />}登录</Button>
+          {oidc && <Button asChild variant="outline" className="w-full"><a href="/api/oidc/login">SSO 登录</a></Button>}
         </div>
         <p className="mt-3 text-[11.5px] leading-4 text-muted-foreground">初始密码见服务端日志或文件 <span className="whitespace-nowrap font-mono">initial-admin-password</span></p>
       </form>

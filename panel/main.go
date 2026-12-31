@@ -318,6 +318,7 @@ func main() {
 	if !*dryRun {
 		go api.clients.Warm()
 	}
+	api.oidc = LoadOIDC()
 	mux := http.NewServeMux()
 	api.Register(mux)
 
