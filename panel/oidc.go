@@ -5,6 +5,8 @@ package main
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -28,7 +30,7 @@ const (
 	oidcCookieName   = "relay_panel_oidc"
 	oidcCookiePath   = "/api/oidc/"
 	oidcFlowTTL      = 10 * time.Minute
-	oidcFlowMax      = 4096 // 未完成登录的上限，超过时丢弃最早的，防止刷接口撑爆内存
+	oidcUsedMax      = 4096 // 已用 state 的记录上限，超过时丢弃最早到期的
 	oidcHTTPTimeout  = 8 * time.Second
 	oidcBodyLimit    = 1 << 20
 	oidcClockSkew    = time.Minute
@@ -54,10 +56,13 @@ type oidcConfig struct {
 	LocalUser    string // 空表示唯一的管理员
 }
 
-// oidcFlow 是一次进行中的登录，只存在内存里，浏览器持有的 Cookie 是取回它的随机编号。
+// oidcFlow 是一次进行中的登录，加密后整个放在浏览器的 Cookie 里，面板不保存；
+// 因此匿名反复发起登录不占内存，也挤不掉别人的登录。
 type oidcFlow struct {
-	state, nonce, verifier string
-	expires                time.Time
+	State    string `json:"s"`
+	Nonce    string `json:"n"`
+	Verifier string `json:"v"`
+	Expires  int64  `json:"e"` // Unix 秒
 }
 
 type oidcEndpoints struct {
@@ -70,10 +75,11 @@ type oidcEndpoints struct {
 type OIDC struct {
 	cfg    oidcConfig
 	client *http.Client
+	aead   cipher.AEAD // 流程 Cookie 的密钥，每次启动随机生成
 
 	mu        sync.Mutex
-	flows     map[string]oidcFlow
-	endpoints *oidcEndpoints // 只缓存成功的结果
+	used      map[string]int64 // 已用过的 state → 到期时间，只有持有效 Cookie 的回调才会写入
+	endpoints *oidcEndpoints   // 只缓存成功的结果
 }
 
 // oidcError 的 reason 只进日志，且只由面板自己的文字组成，不含授权码、令牌或密钥。
@@ -150,9 +156,20 @@ func isHTTPSURL(s string) bool {
 }
 
 func newOIDC(cfg oidcConfig, transport http.RoundTripper) *OIDC {
+	key := make([]byte, 32)
+	_, _ = rand.Read(key) // Go 1.24 起不会返回错误，系统随机源故障时直接终止进程
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		panic(err) // 密钥长度固定为 32，不会发生
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		panic(err)
+	}
 	return &OIDC{
-		cfg:   cfg,
-		flows: map[string]oidcFlow{},
+		cfg:  cfg,
+		aead: aead,
+		used: map[string]int64{},
 		client: &http.Client{
 			Transport: transport,
 			Timeout:   oidcHTTPTimeout,
@@ -170,9 +187,9 @@ func oidcRandom() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-// begin 登记一次新的登录，返回 Cookie 里的编号。
+// begin 生成一次新的登录，返回加密后的 Cookie 值。
 func (o *OIDC) begin() (string, oidcFlow, error) {
-	var v [4]string
+	var v [3]string
 	for i := range v {
 		s, err := oidcRandom()
 		if err != nil {
@@ -180,34 +197,66 @@ func (o *OIDC) begin() (string, oidcFlow, error) {
 		}
 		v[i] = s
 	}
-	now := time.Now()
-	flow := oidcFlow{state: v[1], nonce: v[2], verifier: v[3], expires: now.Add(oidcFlowTTL)}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if len(o.flows) >= oidcFlowMax {
-		oldest := ""
-		for id, f := range o.flows {
-			if now.After(f.expires) {
-				delete(o.flows, id)
-			} else if oldest == "" || f.expires.Before(o.flows[oldest].expires) {
-				oldest = id
-			}
-		}
-		if len(o.flows) >= oidcFlowMax {
-			delete(o.flows, oldest)
-		}
-	}
-	o.flows[v[0]] = flow
-	return v[0], flow, nil
+	flow := oidcFlow{State: v[0], Nonce: v[1], Verifier: v[2], Expires: time.Now().Add(oidcFlowTTL).Unix()}
+	sealed, err := o.seal(flow)
+	return sealed, flow, err
 }
 
-// take 取出并作废一次登录，保证 state / nonce / verifier 只能用一次。
-func (o *OIDC) take(id string) (oidcFlow, bool) {
+func (o *OIDC) seal(flow oidcFlow) (string, error) {
+	plain, err := json.Marshal(flow)
+	if err != nil {
+		return "", err
+	}
+	iv := make([]byte, o.aead.NonceSize())
+	if _, err := rand.Read(iv); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(o.aead.Seal(iv, iv, plain, []byte(oidcCookieName))), nil
+}
+
+func (o *OIDC) open(value string) (oidcFlow, bool) {
+	var flow oidcFlow
+	data, err := base64.RawURLEncoding.DecodeString(value)
+	if err != nil || len(data) < o.aead.NonceSize() {
+		return flow, false
+	}
+	n := o.aead.NonceSize()
+	plain, err := o.aead.Open(nil, data[:n], data[n:], []byte(oidcCookieName))
+	if err != nil {
+		return flow, false
+	}
+	return flow, json.Unmarshal(plain, &flow) == nil
+}
+
+// take 解开 Cookie 并作废这次登录，保证 state / nonce / verifier 只能用一次。
+// 记录满时丢弃最早到期的而不是拒绝登录：被丢弃的 Cookie 仍只对持有它的浏览器有效，
+// 且授权码在身份提供方那边也只能用一次。
+func (o *OIDC) take(value string) (oidcFlow, bool) {
+	flow, ok := o.open(value)
+	now := time.Now().Unix()
+	if !ok || now >= flow.Expires {
+		return oidcFlow{}, false
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	flow, ok := o.flows[id]
-	delete(o.flows, id)
-	return flow, ok && time.Now().Before(flow.expires)
+	if _, dup := o.used[flow.State]; dup {
+		return oidcFlow{}, false
+	}
+	if len(o.used) >= oidcUsedMax {
+		oldest := ""
+		for state, exp := range o.used {
+			if now >= exp {
+				delete(o.used, state)
+			} else if oldest == "" || exp < o.used[oldest] {
+				oldest = state
+			}
+		}
+		if len(o.used) >= oidcUsedMax {
+			delete(o.used, oldest)
+		}
+	}
+	o.used[flow.State] = flow.Expires
+	return flow, true
 }
 
 // fetchJSON 执行请求并解析 JSON；错误里不带响应内容和请求地址。
@@ -267,14 +316,14 @@ func (o *OIDC) authURL(ep *oidcEndpoints, flow oidcFlow) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	challenge := sha256.Sum256([]byte(flow.verifier))
+	challenge := sha256.Sum256([]byte(flow.Verifier))
 	q := u.Query()
 	q.Set("response_type", "code")
 	q.Set("client_id", o.cfg.ClientID)
 	q.Set("redirect_uri", o.cfg.RedirectURL)
 	q.Set("scope", "openid profile")
-	q.Set("state", flow.state)
-	q.Set("nonce", flow.nonce)
+	q.Set("state", flow.State)
+	q.Set("nonce", flow.Nonce)
 	q.Set("code_challenge", base64.RawURLEncoding.EncodeToString(challenge[:]))
 	q.Set("code_challenge_method", "S256")
 	u.RawQuery = q.Encode()
@@ -291,7 +340,7 @@ func (o *OIDC) identify(ctx context.Context, code string, flow oidcFlow) (string
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
 		"redirect_uri":  {o.cfg.RedirectURL},
-		"code_verifier": {flow.verifier},
+		"code_verifier": {flow.Verifier},
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.Token, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -311,7 +360,7 @@ func (o *OIDC) identify(ctx context.Context, code string, flow oidcFlow) (string
 	if tok.AccessToken == "" || !strings.EqualFold(tok.TokenType, "Bearer") {
 		return "", oidcFail(oidcErrToken, "令牌端点没有返回可用的 access token")
 	}
-	sub, err := o.verifyIDToken(tok.IDToken, flow.nonce, time.Now())
+	sub, err := o.verifyIDToken(tok.IDToken, flow.Nonce, time.Now())
 	if err != nil {
 		return "", err
 	}
@@ -468,7 +517,7 @@ func (a *API) finishOIDC(r *http.Request) (string, *User, error) {
 		return "", nil, oidcFail(oidcErrState, "登录已过期或已使用")
 	}
 	q := r.URL.Query()
-	if subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(flow.state)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(flow.State)) != 1 {
 		return "", nil, oidcFail(oidcErrState, "state 不匹配")
 	}
 	if q.Has("error") {
