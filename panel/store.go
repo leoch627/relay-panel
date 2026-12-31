@@ -460,13 +460,57 @@ func (s *Store) Login(username, password, clientIP string) (string, *User, error
 	}
 	s.RecordLoginSuccess(clientIP, username)
 
-	tok := make([]byte, 32)
-	if _, err := rand.Read(tok); err != nil {
-		return "", nil, err
-	}
-	token := hex.EncodeToString(tok)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	token, err := s.newSessionLocked(u.ID)
+	if err != nil {
+		return "", nil, err
+	}
+	return token, u, nil
+}
+
+var ErrSSOUser = errors.New("没有可用于 SSO 登录的面板用户")
+
+// LoginSSO 为已通过 SSO 验证的人创建会话。username 为空时使用唯一的管理员，
+// 有多个管理员则拒绝，由部署者用 OIDC_LOCAL_USER 指定。
+func (s *Store) LoginSSO(username string) (string, *User, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var u *User
+	for _, x := range s.st.Users {
+		if username != "" {
+			if strings.EqualFold(x.Username, username) {
+				u = x
+				break
+			}
+			continue
+		}
+		if x.IsAdmin {
+			if u != nil {
+				return "", nil, fmt.Errorf("%w：有多个管理员，请设置 OIDC_LOCAL_USER", ErrSSOUser)
+			}
+			u = x
+		}
+	}
+	if u == nil {
+		return "", nil, fmt.Errorf("%w：用户不存在", ErrSSOUser)
+	}
+	if u.Disabled {
+		return "", nil, fmt.Errorf("%w：账号已被禁用", ErrSSOUser)
+	}
+	token, err := s.newSessionLocked(u.ID)
+	if err != nil {
+		return "", nil, err
+	}
+	return token, cloneUser(u), nil
+}
+
+func (s *Store) newSessionLocked(userID int64) (string, error) {
+	tok := make([]byte, 32)
+	if _, err := rand.Read(tok); err != nil {
+		return "", err
+	}
+	token := hex.EncodeToString(tok)
 	now := time.Now()
 	// 过期会话只在被再次使用时才会删除，顺带在每次登录时清理，避免状态文件无限增长
 	oldSessions := maps.Clone(s.st.Sessions)
@@ -475,12 +519,12 @@ func (s *Store) Login(username, password, clientIP string) (string, *User, error
 			delete(s.st.Sessions, tok)
 		}
 	}
-	s.st.Sessions[token] = Session{UserID: u.ID, ExpiresAt: now.Add(7 * 24 * time.Hour)}
+	s.st.Sessions[token] = Session{UserID: userID, ExpiresAt: now.Add(7 * 24 * time.Hour)}
 	if err := s.saveLocked(); err != nil {
 		s.st.Sessions = oldSessions
-		return "", nil, err
+		return "", err
 	}
-	return token, u, nil
+	return token, nil
 }
 
 func (s *Store) Auth(token string) *User {
