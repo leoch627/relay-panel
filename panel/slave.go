@@ -49,6 +49,7 @@ type Slave struct {
 	tunnelProc     *ProcessManager // 直跑模式非 nil
 	tunnelFP       string          // 本机出口证书指纹
 	unitDir        string
+	resolver       *remoteResolver // 定时重新解析落地域名
 }
 
 // slaveUpgrade 记录在线升级的进度。下载在后台进行，不阻塞配置拉取与配额巡检；
@@ -62,12 +63,13 @@ type slaveUpgrade struct {
 }
 
 type slaveState struct {
-	Applied     map[string]int64     `json:"applied"` // tag -> 已应用版本（revision）
-	QuotaStops  map[string]quotaStop `json:"quota_stops,omitempty"`
-	QuotaResets map[string]int64     `json:"quota_resets,omitempty"`
-	Rules       []nodeRulePayload    `json:"rules,omitempty"` // last pull, also used for offline quota checks
-	KernelHash  string               `json:"kernel_hash,omitempty"`
-	Tunnels     map[string]string    `json:"tunnels,omitempty"` // 隧道名 -> 已应用配置的摘要
+	Applied     map[string]int64          `json:"applied"` // tag -> 已应用版本（revision）
+	QuotaStops  map[string]quotaStop      `json:"quota_stops,omitempty"`
+	QuotaResets map[string]int64          `json:"quota_resets,omitempty"`
+	Rules       []nodeRulePayload         `json:"rules,omitempty"` // last pull, also used for offline quota checks
+	KernelHash  string                    `json:"kernel_hash,omitempty"`
+	Tunnels     map[string]string         `json:"tunnels,omitempty"`  // 隧道名 -> 已应用配置的摘要
+	Resolved    map[string]resolvedTarget `json:"resolved,omitempty"` // tag -> 实例启动时落地域名的地址
 }
 
 type quotaStop struct {
@@ -93,6 +95,7 @@ func NewSlave(masterURL, nodeKey string, run *Runner, p Paths, tlsCfg *tls.Confi
 		probe:        probeOne,
 		updater:      NewUpdater(run.DryRun, true),
 		unitDir:      "/etc/systemd/system",
+		resolver:     newRemoteResolver(),
 	}
 	if direct {
 		s.proc = NewProcessManager(run, p)
@@ -584,6 +587,9 @@ func (s *Slave) Run() {
 			stats, quotaChanged := s.enforceQuotas(&pr, &st)
 			changed = quotaChanged || changed
 			if s.reconcile(&pr, &st) {
+				changed = true
+			}
+			if s.refreshRemotes(&pr, &st) {
 				changed = true
 			}
 			if s.reconcileTunnels(pr.Tunnel, &st) {
