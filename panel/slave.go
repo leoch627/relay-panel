@@ -49,6 +49,7 @@ type Slave struct {
 	tunnelProc     *ProcessManager // 直跑模式非 nil
 	tunnelFP       string          // 本机出口证书指纹
 	unitDir        string
+	resolver       *remoteResolver // 定时重新解析落地域名
 }
 
 // slaveUpgrade 记录在线升级的进度。下载在后台进行，不阻塞配置拉取与配额巡检；
@@ -70,7 +71,8 @@ type slaveState struct {
 	Tunnels     map[string]string    `json:"tunnels,omitempty"` // 隧道名 -> 已应用配置的摘要
 	// TunnelServerVersion 是出口服务端进程上次启动时代理的版本。systemd 出口进程独立于代理，
 	// 代理升级后它仍跑旧程序（例如不支持 UDP），版本不同时重启一次换成新程序。
-	TunnelServerVersion string `json:"tunnel_server_version,omitempty"`
+	TunnelServerVersion string                    `json:"tunnel_server_version,omitempty"`
+	Resolved            map[string]resolvedTarget `json:"resolved,omitempty"` // tag -> 实例启动时落地域名的地址
 }
 
 type quotaStop struct {
@@ -96,6 +98,7 @@ func NewSlave(masterURL, nodeKey string, run *Runner, p Paths, tlsCfg *tls.Confi
 		probe:        probeOne,
 		updater:      NewUpdater(run.DryRun, true),
 		unitDir:      "/etc/systemd/system",
+		resolver:     newRemoteResolver(),
 	}
 	if direct {
 		s.proc = NewProcessManager(run, p)
@@ -587,6 +590,9 @@ func (s *Slave) Run() {
 			stats, quotaChanged := s.enforceQuotas(&pr, &st)
 			changed = quotaChanged || changed
 			if s.reconcile(&pr, &st) {
+				changed = true
+			}
+			if s.refreshRemotes(&pr, &st) {
 				changed = true
 			}
 			if s.reconcileTunnels(pr.Tunnel, &st) {
