@@ -11,7 +11,8 @@ import type { SortDir } from "@/lib/ruleForm";
 import { isHalted, hasIssue, ruleState } from "@/lib/ruleState";
 import { hasToken, matchQuery, parseQuery, toggleToken } from "@/lib/ruleQuery";
 import { fmtListen, fmtTarget, groupMembers } from "@/lib/ruleEdit";
-import { COLUMNS, SORT_KEYS, sortRuleRows, type ColPrefs, type RuleSortKey } from "@/lib/ruleTable";
+import { buildRuleRows, refreshRows, type RuleRow } from "@/lib/ruleGroups";
+import { COLUMNS, SORT_KEYS, type ColPrefs, type RuleSortKey } from "@/lib/ruleTable";
 import { rulePutBody, type RulePatch } from "@/lib/rulePatch";
 import { Button } from "@/components/ui/button";
 import {
@@ -70,7 +71,7 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
   const [active, setActive] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [editing, setEditing] = useState<Editing | null>(null);
-  const [menu, setMenu] = useState<{ rule: Rule; x: number; y: number } | null>(null);
+  const [menu, setMenu] = useState<{ row: RuleRow; x: number; y: number } | null>(null);
   const [overlay, setOverlay] = useState<Map<string, RulePatch>>(new Map());
   const searchRef = useRef<HTMLInputElement>(null);
   const dirtyRef = useRef(false);
@@ -131,16 +132,14 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
     }
     return c;
   }, [matched]);
-  const sorted = useMemo(() => sortRuleRows(status === "all" ? matched : matched.filter((r) => (status === "issue" ? hasIssue(r) : ruleState(r).group === status)), sort.key, sort.dir), [matched, status, sort]);
+  const shown = useMemo(() => (status === "all" ? matched : matched.filter((r) => (status === "issue" ? hasIssue(r) : ruleState(r).group === status))), [matched, status]);
+  // 同组规则合并成一行，点开才列出各节点
+  const built = useMemo(() => buildRuleRows(shown, rules, expanded, sort.key, sort.dir), [shown, rules, expanded, sort]);
 
   // 编辑期间冻结行的顺序和范围：移动 DOM 会让输入框失焦，被筛掉则会丢掉输入
-  const frozen = useRef<string[]>([]);
-  if (!editing) frozen.current = sorted.map((r) => r.tag);
-  const rows = useMemo(() => {
-    if (!editing) return sorted;
-    const m = new Map(rules.map((r) => [r.tag, r]));
-    return frozen.current.flatMap((t) => m.get(t) || []);
-  }, [editing, sorted, rules]);
+  const frozen = useRef<RuleRow[]>([]);
+  if (!editing) frozen.current = built;
+  const rows = useMemo(() => (editing ? refreshRows(frozen.current, rules) : built), [editing, built, rules]);
 
   const nodeCounts = useMemo(() => {
     const m = new Map<string, number>();
@@ -148,23 +147,24 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
     return m;
   }, [rules]);
 
-  const visibleSelected = rows.filter((r) => selected.has(r.tag)).length;
-  const allChecked = rows.length > 0 && visibleSelected === rows.length ? true : visibleSelected > 0 ? "indeterminate" as const : false;
+  const visibleSelected = shown.filter((r) => selected.has(r.tag)).length;
+  const allChecked = shown.length > 0 && visibleSelected === shown.length ? true : visibleSelected > 0 ? "indeterminate" as const : false;
   const toggleAll = () => setSelected((prev) => {
     const next = new Set(prev);
-    rows.forEach((r) => (allChecked === true ? next.delete(r.tag) : next.add(r.tag)));
+    shown.forEach((r) => (allChecked === true ? next.delete(r.tag) : next.add(r.tag)));
     return next;
   });
   const anchor = useRef<string | null>(null);
-  const selectOne = (tag: string, range: boolean) => {
-    const from = rows.findIndex((r) => r.tag === anchor.current), to = rows.findIndex((r) => r.tag === tag);
-    const on = !selected.has(tag);
-    const tags = range && from >= 0 ? rows.slice(Math.min(from, to), Math.max(from, to) + 1).map((r) => r.tag) : [tag];
+  // 勾选组行等于勾选组内符合筛选的全部成员
+  const selectOne = (row: RuleRow, range: boolean) => {
+    const from = rows.findIndex((r) => r.id === anchor.current), to = rows.findIndex((r) => r.id === row.id);
+    const on = !row.tags.every((t) => selected.has(t));
+    const tags = range && from >= 0 ? rows.slice(Math.min(from, to), Math.max(from, to) + 1).flatMap((r) => r.tags) : row.tags;
     setSelected((prev) => { const next = new Set(prev); tags.forEach((t) => (on ? next.add(t) : next.delete(t))); return next; });
-    anchor.current = tag;
-    setActive(tag);
+    anchor.current = row.id;
+    setActive(row.id);
   };
-  const toggleExpand = (tag: string) => setExpanded((p) => { const n = new Set(p); if (!n.delete(tag)) n.add(tag); return n; });
+  const toggleExpand = (id: string) => setExpanded((p) => { const n = new Set(p); if (!n.delete(id)) n.add(id); return n; });
 
   const saveField = async (tag: string, patch: RulePatch) => {
     const cur = rulesRef.current.find((r) => r.tag === tag);
@@ -203,6 +203,21 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
       reload();
     } catch (e) { toast.error(errMsg(e)); }
     finally { setBusyTags((p) => { const n = new Set(p); n.delete(r.tag); return n; }); }
+  };
+
+  // 整组启停走批量接口；混合状态时 action 由菜单指定
+  const toggleGroup = async ({ id, group }: RuleRow, action?: "start" | "stop") => {
+    const g = group!, act = action || (g.members.every(isHalted) ? "start" : "stop");
+    const hit = g.members.filter((m) => isHalted(m) === (act === "start"));
+    if (act === "stop" && !(await confirm({ title: `停止整组 ${g.name}？`, description: `${hit.length} 个节点上的现有连接会断开。`, confirmText: `停止 ${hit.length} 条` }))) return;
+    if (act === "start" && hit.some(overQuota) && !(await confirm({ title: "包含已超配额的规则", description: "启动会清零用量并重新计算配额。", confirmText: "启动" }))) return;
+    setBusyTags((p) => new Set(p).add(id));
+    try {
+      const res = await api<{ done: number; skipped: number; error?: string }>("/api/rules/batch", { body: { tags: hit.map((m) => m.tag), action: act } });
+      toast[res.error ? "warning" : "success"](`已下发${act === "start" ? "启动" : "停止"}：${g.name}，${res.done}/${hit.length}`, { description: res.error || undefined });
+      reload();
+    } catch (e) { toast.error(errMsg(e)); }
+    finally { setBusyTags((p) => { const n = new Set(p); n.delete(id); return n; }); }
   };
 
   const groupSize = (r: Rule) => groupMembers(r, rules).length;
@@ -251,16 +266,16 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
     if (editing) return;
     if (e.key === "n") { e.preventDefault(); openSheet("create"); return; }
     if (e.key === "Escape") { if (selected.size) setSelected(new Set()); else setActive(null); return; }
-    const i = rows.findIndex((r) => r.tag === active), cur = rows[i];
-    const move = (d: number) => { e.preventDefault(); const next = rows[Math.min(rows.length - 1, Math.max(0, i < 0 ? 0 : i + d))]; if (next) setActive(next.tag); };
+    const i = rows.findIndex((r) => r.id === active), cur = rows[i];
+    const move = (d: number) => { e.preventDefault(); const next = rows[Math.min(rows.length - 1, Math.max(0, i < 0 ? 0 : i + d))]; if (next) setActive(next.id); };
     if (e.key === "j" || (cur && e.key === "ArrowDown")) return move(1);
     if (e.key === "k" || (cur && e.key === "ArrowUp")) return move(-1);
     if (!cur || (t?.closest("button,a") && (e.key === "Enter" || e.key === " "))) return;
-    if (e.key === "Enter") { e.preventDefault(); openSheet("edit", cur); }
-    else if (e.key === "F2") { e.preventDefault(); setEditing({ tag: cur.tag, field: "listen" }); }
-    else if (e.key === " ") { e.preventDefault(); selectOne(cur.tag, e.shiftKey); }
-    else if (e.key === "ArrowRight" || e.key === "ArrowLeft") { if (expanded.has(cur.tag) !== (e.key === "ArrowRight")) toggleExpand(cur.tag); }
-    else if (e.key === "c") void copyEntry(cur, nodeMap.get(cur.node_id));
+    if (e.key === "Enter") { e.preventDefault(); openSheet("edit", cur.rule); }
+    else if (e.key === "F2") { e.preventDefault(); setEditing({ id: cur.id, field: "listen" }); }
+    else if (e.key === " ") { e.preventDefault(); selectOne(cur, e.shiftKey); }
+    else if (e.key === "ArrowRight" || e.key === "ArrowLeft") { if (expanded.has(cur.id) !== (e.key === "ArrowRight")) toggleExpand(cur.id); }
+    else if (e.key === "c") void copyEntry(cur.group ? cur.group.members : [cur.rule], nodeMap);
   };
   useEffect(() => {
     const h = (e: KeyboardEvent) => keyRef.current(e);
@@ -273,7 +288,7 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
   const filtering = !!q.trim() || status !== "all" || nodeFilter.length > 0;
   const toggleNode = (id: string) => patchView({ nodes: nodeFilter.includes(id) ? nodeFilter.filter((x) => x !== id) : [...nodeFilter, id] });
   const nodeLabel = nodeFilter.map((id) => (id === "0" ? "本机" : nodeMap.get(Number(id))?.name || `#${id}`)).join(", ");
-  const mr = menu?.rule;
+  const mr = menu?.row.rule, mg = menu?.row.group;
   const kbd = (k: string) => <span className="ml-auto pl-4 font-mono text-[10px] text-muted-foreground max-sm:hidden">{k}</span>;
 
   return (
@@ -294,7 +309,7 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
             ref={searchRef} value={q} onChange={(e) => patchView({ q: e.target.value })} aria-label="搜索规则" title={SYNTAX} spellCheck={false} autoComplete="off"
             onKeyDown={(e) => {
               if (e.key === "Escape") { if (q) patchView({ q: "" }); else e.currentTarget.blur(); }
-              else if ((e.key === "Enter" || e.key === "ArrowDown") && !e.nativeEvent.isComposing && rows[0]) { e.preventDefault(); e.currentTarget.blur(); setActive(rows[0].tag); }
+              else if ((e.key === "Enter" || e.key === "ArrowDown") && !e.nativeEvent.isComposing && rows[0]) { e.preventDefault(); e.currentTarget.blur(); setActive(rows[0].id); }
             }}
             placeholder="node:HK port:20001 proxy:v2  /"
             className="h-7 w-full rounded-md border border-input bg-card pl-7 pr-7 font-mono text-xs outline-none placeholder:text-muted-foreground/60 focus-visible:border-ring"
@@ -355,7 +370,7 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
           rows={rows} rules={rules} nodeMap={nodeMap} showOwner={isAdmin && new Set(rules.map((r) => r.owner)).size > 1} prefs={prefs}
           sort={sort} onSort={onSort} selected={selected} onSelect={selectOne} onSelectAll={toggleAll} allChecked={allChecked}
           active={active} onActive={setActive} expanded={expanded} onExpand={toggleExpand} editing={editing} onEdit={setEditing} onSave={saveField} dirtyRef={dirtyRef}
-          onOpen={(r) => openSheet("edit", r)} onToggle={toggleRule} onMenu={(rule, x, y) => setMenu({ rule, x, y })} busyTags={busyTags}
+          onOpen={(r) => openSheet("edit", r)} onToggle={(row) => void (row.group ? toggleGroup(row) : toggleRule(row.rule))} onMenu={(row, x, y) => setMenu({ row, x, y })} busyTags={busyTags}
           empty={
             <div className="flex h-24 items-center justify-center gap-3 text-xs text-muted-foreground">
               {!data ? (error ? "加载失败" : "加载中") : rules.length ? <>无匹配<Button size="xs" variant="outline" onClick={clearFilters}>清除筛选</Button></> : <>没有规则<Button size="xs" onClick={() => openSheet("create")}><Plus />新建</Button></>}
@@ -371,8 +386,8 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
             <Button size="xs" variant="ghost" disabled={busy} className="text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={() => runBatch("delete")}><Trash2 />删除</Button>
             <Button size="xs" variant="ghost" className="ml-auto" title="Esc" onClick={() => setSelected(new Set())}><X />取消</Button>
           </> : <>
-            <span className="tabular">{rows.length}/{rules.length} 条</span>
-            <span className="ml-auto text-[11px] max-md:hidden" title="j/k 移动，Enter 编辑，F2 改监听，空格 勾选，c 复制入口，n 新建">双击单元格直接改</span>
+            <span className="tabular">{rows.filter((r) => !r.child).length} 行，{shown.length}/{rules.length} 条</span>
+            <span className="ml-auto text-[11px] max-md:hidden" title="j/k 移动，Enter 编辑，F2 改监听，空格 勾选，→/← 展开收起，c 复制入口，n 新建">双击单元格直接改</span>
           </>}
         </div>
       </div>
@@ -381,13 +396,16 @@ export function Rules({ isAdmin }: { isAdmin: boolean }) {
         <DropdownMenuTrigger asChild><span aria-hidden className="pointer-events-none fixed h-0 w-0" style={{ left: menu?.x ?? 0, top: menu?.y ?? 0 }} /></DropdownMenuTrigger>
         <DropdownMenuContent align="start" sideOffset={2} className="w-48" onCloseAutoFocus={(e) => e.preventDefault()}>
           {mr && <>
-            <DropdownMenuItem onSelect={() => openSheet("edit", mr)}><Pencil />编辑{kbd("Enter")}</DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => openSheet("edit", mr)}><Pencil />{mg ? "编辑整组" : "编辑"}{kbd("Enter")}</DropdownMenuItem>
             <DropdownMenuItem onSelect={() => openSheet("duplicate", mr)}><Copy />复制规则</DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => void copyEntry(mr, nodeMap.get(mr.node_id))}><Link2 />复制入口{kbd("c")}</DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => void toggleRule(mr)}>{isHalted(mr) ? <Play /> : <Pause />}{isHalted(mr) ? "启动" : "停止"}</DropdownMenuItem>
-            {mr.node_id === 0 && <DropdownMenuItem onSelect={() => setLogsRule(mr)}><ScrollText />日志</DropdownMenuItem>}
+            <DropdownMenuItem onSelect={() => void copyEntry(mg ? mg.members : [mr], nodeMap)}><Link2 />复制入口{kbd("c")}</DropdownMenuItem>
+            {mg ? <>
+              {mg.members.some(isHalted) && <DropdownMenuItem onSelect={() => void toggleGroup(menu!.row, "start")}><Play />启动整组</DropdownMenuItem>}
+              {!mg.members.every(isHalted) && <DropdownMenuItem onSelect={() => void toggleGroup(menu!.row, "stop")}><Pause />停止整组</DropdownMenuItem>}
+            </> : <DropdownMenuItem onSelect={() => void toggleRule(mr)}>{isHalted(mr) ? <Play /> : <Pause />}{isHalted(mr) ? "启动" : "停止"}</DropdownMenuItem>}
+            {!mg && mr.node_id === 0 && <DropdownMenuItem onSelect={() => setLogsRule(mr)}><ScrollText />日志</DropdownMenuItem>}
             <DropdownMenuSeparator />
-            <DropdownMenuItem destructive onSelect={() => void del(mr)}><Trash2 />删除{groupSize(mr) > 1 && `（仅 ${mr.node_name}）`}</DropdownMenuItem>
+            {!mg && <DropdownMenuItem destructive onSelect={() => void del(mr)}><Trash2 />删除{groupSize(mr) > 1 && `（仅 ${mr.node_name}）`}</DropdownMenuItem>}
             {groupSize(mr) > 1 && <DropdownMenuItem destructive onSelect={() => void delGroup(mr)}><Trash2 />删除整组 ×{groupSize(mr)}</DropdownMenuItem>}
           </>}
         </DropdownMenuContent>
