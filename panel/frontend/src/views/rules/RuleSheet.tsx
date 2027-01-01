@@ -96,7 +96,7 @@ export function RuleSheet(props: Props) {
       }}>
         <div className="flex h-11 shrink-0 items-center gap-2 border-b pl-4 pr-12">
           <SheetTitle className="shrink-0 text-[13px]">{mode === "edit" ? "编辑转发" : mode === "duplicate" ? "复制转发" : "新建转发"}</SheetTitle>
-          <SheetDescription className="truncate font-mono text-xs">{mode === "edit" ? `tcp-pool@${rule?.tag}` : mode === "duplicate" ? `来源 ${rule?.tag}` : ""}</SheetDescription>
+          <SheetDescription className="truncate font-mono text-xs">{mode === "edit" ? (rule?.group && props.rules.filter((r) => r.group === rule.group).length > 1 ? `组 ${rule.group}` : `tcp-pool@${rule?.tag}`) : mode === "duplicate" ? `来源 ${rule?.tag}` : ""}</SheetDescription>
         </div>
         <RuleFormView key={session} {...props} />
       </SheetContent>

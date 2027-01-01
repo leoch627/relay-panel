@@ -7,20 +7,22 @@ import { isHalted, probeReason, probeView, ruleState, toneText } from "@/lib/rul
 import { fmtLimit, fmtListen, fmtTarget, type EditField } from "@/lib/ruleEdit";
 import { COLUMNS, layoutColumns, ruleUsed, type ColKey, type ColPrefs, type ColWidths, type RuleSortKey } from "@/lib/ruleTable";
 import type { RulePatch } from "@/lib/rulePatch";
+import { issueReason, type GroupSummary, type RuleRow } from "@/lib/ruleGroups";
 import { Checkbox } from "@/components/ui/checkbox";
 import { StatusDot } from "@/components/common";
 import { copyEntry, ruleEntry } from "@/views/rules/entry";
 import { InlineEdit } from "@/views/rules/InlineEdit";
 import { RuleDetail } from "@/views/rules/RuleDetail";
 
-export interface Editing { tag: string; field: EditField }
+// id 是行 id：单条规则为标签，规则组见 groupRowId
+export interface Editing { id: string; field: EditField }
 export interface TableProps {
-  rows: Rule[]; rules: Rule[]; nodeMap: Map<number, NodeInfo>; showOwner: boolean; prefs: ColPrefs;
+  rows: RuleRow[]; rules: Rule[]; nodeMap: Map<number, NodeInfo>; showOwner: boolean; prefs: ColPrefs;
   sort: { key: RuleSortKey | null; dir: SortDir }; onSort: (k: RuleSortKey) => void;
-  selected: Set<string>; onSelect: (tag: string, range: boolean) => void; onSelectAll: () => void; allChecked: boolean | "indeterminate";
-  active: string | null; onActive: (tag: string) => void; expanded: Set<string>; onExpand: (tag: string) => void;
+  selected: Set<string>; onSelect: (row: RuleRow, range: boolean) => void; onSelectAll: () => void; allChecked: boolean | "indeterminate";
+  active: string | null; onActive: (id: string) => void; expanded: Set<string>; onExpand: (id: string) => void;
   editing: Editing | null; onEdit: (e: Editing | null) => void; onSave: (tag: string, patch: RulePatch) => Promise<void>; dirtyRef: MutableRefObject<boolean>;
-  onOpen: (r: Rule) => void; onToggle: (r: Rule) => void; onMenu: (r: Rule, x: number, y: number) => void; busyTags: Set<string>;
+  onOpen: (r: Rule) => void; onToggle: (row: RuleRow) => void; onMenu: (row: RuleRow, x: number, y: number) => void; busyTags: Set<string>;
   empty: ReactNode;
 }
 
@@ -74,7 +76,7 @@ export function RulesTable(p: TableProps) {
     };
     const available = COLUMNS.map((c) => c.key).filter((k) => (k === "owner" ? p.showOwner : k === "tunnel" ? prefs.tunnel || rules.some((r) => r.tunnel_exit_id) : true));
     const tag = clamp(longest(rules, (r) => r.tag) + 50, 130, 200);
-    const fixed = 46 + tag + 54;
+    const fixed = 46 + tag + 78;
     // 先让备注显示全，剩下的给没显示全的目标和 RTT 错误原文
     const px = (t: string) => [...t].reduce((n, c) => n + (c.charCodeAt(0) > 255 ? 11.5 : 6.8), 0);
     const want = rules.reduce((m, r) => Math.max(m, px(r.tag) + (r.group ? 44 : 0) + (r.remark ? px(r.remark) + 6 : 0) + 30), 0);
@@ -99,82 +101,94 @@ export function RulesTable(p: TableProps) {
   useEffect(() => () => clearTimeout(timer.current), []);
   const lastShift = useRef(false);
 
-  const startEdit = (tag: string, field: EditField) => {
+  const startEdit = (id: string, field: EditField) => {
     if (p.dirtyRef.current) { ref.current?.querySelector<HTMLElement>("[data-editor] input, [data-editor] [tabindex='0']")?.focus(); return; }
-    p.onEdit({ tag, field });
+    p.onEdit({ id, field });
   };
-  const rowHandlers = (r: Rule) => ({
+  const rowHandlers = (row: RuleRow) => { const { id, rule: r, group } = row; return {
     onClick: (e: React.MouseEvent) => {
       const t = e.target as HTMLElement;
       if (t.closest("[data-stop]") || e.detail > 1) return;
       if (window.getSelection()?.toString()) return; // 正在选文字
-      p.onActive(r.tag);
+      p.onActive(id);
       const field = t.closest<HTMLElement>("[data-edit]")?.dataset.edit;
-      const act = () => (field === "listen" && t.closest("[data-copy]") ? void copyEntry(r, p.nodeMap.get(r.node_id)) : p.onOpen(r));
+      // 组行点开看成员；入口复制全组去重后的地址
+      const act = () => (field === "listen" && t.closest("[data-copy]") ? void copyEntry(group ? group.members : [r], p.nodeMap) : group ? p.onExpand(id) : p.onOpen(r));
       clearTimeout(timer.current);
       if (p.dirtyRef.current) return;
-      if (field && !compact) timer.current = setTimeout(act, 230); else act();
+      // 组名上立刻展开，不等双击
+      if (field && !compact && !(group && field === "remark")) timer.current = setTimeout(act, 230); else act();
     },
     onDoubleClick: (e: React.MouseEvent) => {
       const t = e.target as HTMLElement;
       const field = t.closest<HTMLElement>("[data-edit]")?.dataset.edit as EditField | undefined;
-      if (t.closest("[data-stop]") || !field) return;
+      if (t.closest("[data-stop]") || !field || (group && field === "remark")) return;
       clearTimeout(timer.current);
       window.getSelection()?.removeAllRanges();
-      startEdit(r.tag, field);
+      startEdit(id, field);
     },
     onContextMenu: (e: React.MouseEvent) => {
       if ((e.target as HTMLElement).closest("[data-editor]") || window.getSelection()?.toString()) return;
       e.preventDefault();
       clearTimeout(timer.current);
-      p.onActive(r.tag);
-      p.onMenu(r, e.clientX, e.clientY);
+      p.onActive(id);
+      p.onMenu(row, e.clientX, e.clientY);
     },
-  });
+  }; };
 
-  const check = (r: Rule) => (
+  const picked = (row: RuleRow) => { const n = row.tags.filter((t) => p.selected.has(t)).length; return n === 0 ? false : n === row.tags.length ? true : "indeterminate" as const; };
+  const nameOf = (row: RuleRow) => (row.group ? `组 ${row.group.name}` : row.rule.tag);
+  const check = (row: RuleRow) => (
     <Checkbox
-      checked={p.selected.has(r.tag)} aria-label={`选择 ${r.tag}`} className="h-3.5 w-3.5 rounded-[4px]"
-      onClick={(e) => { lastShift.current = e.shiftKey; }} onCheckedChange={() => p.onSelect(r.tag, lastShift.current)}
+      checked={picked(row)} aria-label={`选择 ${nameOf(row)}`} className="h-3.5 w-3.5 rounded-[4px]"
+      onClick={(e) => { lastShift.current = e.shiftKey; }} onCheckedChange={() => p.onSelect(row, lastShift.current)}
     />
   );
-  const actions = (r: Rule) => {
-    const halted = isHalted(r);
+  const actions = (row: RuleRow) => {
+    const { rule: r, group } = row;
+    const halted = group ? group.members.every(isHalted) : isHalted(r);
     return <>
-      <button type="button" disabled={p.busyTags.has(r.tag)} onClick={() => p.onToggle(r)} title={halted ? "启动" : "停止"} aria-label={`${halted ? "启动" : "停止"} ${r.tag}`}
+      {group && <button type="button" title="编辑整组" aria-label={`编辑 ${nameOf(row)}`} onClick={() => p.onOpen(r)}
+        className="grid h-6 w-6 place-items-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"><Pencil className="h-3.5 w-3.5" /></button>}
+      <button type="button" disabled={p.busyTags.has(row.id)} onClick={() => p.onToggle(row)} title={`${halted ? "启动" : "停止"}${group ? "整组" : ""}`} aria-label={`${halted ? "启动" : "停止"} ${nameOf(row)}`}
         className={cn("grid h-6 w-6 place-items-center rounded hover:bg-accent disabled:opacity-40", halted ? "text-success" : "text-muted-foreground hover:text-warning")}>
         {halted ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
       </button>
-      <button type="button" title="更多" aria-label={`更多 ${r.tag}`} aria-haspopup="menu" onClick={(e) => { const b = e.currentTarget.getBoundingClientRect(); p.onMenu(r, b.right, b.bottom); }}
+      <button type="button" title="更多" aria-label={`更多 ${nameOf(row)}`} aria-haspopup="menu" onClick={(e) => { const b = e.currentTarget.getBoundingClientRect(); p.onMenu(row, b.right, b.bottom); }}
         className="grid h-6 w-6 place-items-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"><MoreHorizontal className="h-3.5 w-3.5" /></button>
     </>;
   };
   const groupSize = (r: Rule) => (r.group ? rules.filter((x) => x.group === r.group).length : 1);
 
-  const editor = (r: Rule, field: EditField) => p.editing?.tag === r.tag && p.editing.field === field && (
+  const editor = ({ id, rule: r }: RuleRow, field: EditField) => p.editing?.id === id && p.editing.field === field && (
     <InlineEdit
-      key={`${r.tag}.${field}`} rule={r} rules={rules} field={field} dirtyRef={p.dirtyRef} onSave={(patch) => p.onSave(r.tag, patch)} onClose={() => p.onEdit(null)}
+      key={`${id}.${field}`} rule={r} rules={rules} field={field} dirtyRef={p.dirtyRef} onSave={(patch) => p.onSave(r.tag, patch)} onClose={() => p.onEdit(null)}
       onTab={(back) => {
         const order = EDIT_ORDER.filter((f) => f === "remark" || layout.cols.includes(({ listen: "port", target: "target", proxy: "proxy", limit: "limit", quota: "traffic" } as const)[f]) || (f === "proxy" && layout.cols.includes("proto")));
-        p.onEdit({ tag: r.tag, field: order[(order.indexOf(field) + (back ? -1 : 1) + order.length) % order.length] });
+        p.onEdit({ id, field: order[(order.indexOf(field) + (back ? -1 : 1) + order.length) % order.length] });
       }}
     />
   );
 
-  const cell = (r: Rule, key: ColKey): ReactNode => {
+  const cell = (row: RuleRow, key: ColKey): ReactNode => {
+    const { id, rule: r, group: g } = row;
     const node = p.nodeMap.get(r.node_id), st = ruleState(r), pv = probeView(r), merged = layout.merged;
     const dash = <span className="text-muted-foreground/40">-</span>;
     // 悬停出现铅笔；内容裁剪放在内层，编辑框才能溢出单元格
     const editable = (field: EditField, content: ReactNode, title?: string) => (
       <div data-edit={field} className="group/cell relative flex h-[31px] items-center">
         <div className="min-w-0 flex-1 truncate px-1.5" title={title}>{content}</div>
-        <button type="button" data-stop tabIndex={-1} aria-label={`编辑 ${r.tag} ${field}`} onClick={() => startEdit(r.tag, field)}
+        <button type="button" data-stop tabIndex={-1} aria-label={`编辑 ${nameOf(row)} ${field}`} onClick={() => startEdit(id, field)}
           className="absolute right-0 top-1.5 hidden h-5 w-5 place-items-center rounded border bg-popover text-muted-foreground hover:text-foreground group-hover/cell:grid"><Pencil className="h-3 w-3" /></button>
-        {editor(r, field)}
+        {editor(row, field)}
       </div>
     );
     const plain = (content: ReactNode, title?: string, className?: string) => <div className={cn("truncate px-1.5", className)} title={title}>{content}</div>;
     const proxy = r.proxy_protocol ? `v${r.proxy_protocol}` : "";
+    if (g) {
+      const own = groupCell(g, key, editable, plain);
+      if (own !== undefined) return own;
+    }
     switch (key) {
       case "node": {
         const bad = r.node_id !== 0 && (!node || !node.online);
@@ -211,17 +225,58 @@ export function RulesTable(p: TableProps) {
     }
   };
 
-  const tagCell = (r: Rule) => {
-    const st = ruleState(r), n = groupSize(r);
-    return (
+  // 组行里和单条规则不一样的列；返回 undefined 的列沿用代表成员的显示
+  const groupCell = (g: GroupSummary, key: ColKey, editable: (f: EditField, c: ReactNode, title?: string) => ReactNode, plain: (c: ReactNode, title?: string, cls?: string) => ReactNode): ReactNode => {
+    const n = g.members.length;
+    const each = (f: (r: Rule) => string) => g.members.map((m) => `${m.node_name}: ${f(m)}`).join("\n");
+    const mixed = <span className="text-warning">多值</span>;
+    switch (key) {
+      case "node": {
+        const off = g.members.filter((m) => m.node_id !== 0 && !p.nodeMap.get(m.node_id)?.online).length;
+        return plain(off ? <span className="text-destructive">{off}/{n} 离线</span> : `${n} 节点`, g.members.map((m) => m.node_name).join("\n"));
+      }
+      case "port": return g.mixed.has("listen") ? editable("listen", mixed, each(fmtListen)) : undefined;
+      case "target": return g.mixed.has("target") ? editable("target", mixed, each(fmtTarget)) : undefined;
+      case "proto": return g.mixed.has("proto") || (layout.merged.has("proxy") && g.mixed.has("proxy"))
+        ? plain(mixed, each((r) => [r.enable_tcp && "TCP", r.enable_udp && "UDP", r.proxy_protocol && `PROXY v${r.proxy_protocol}`].filter(Boolean).join("+"))) : undefined;
+      case "proxy": return g.mixed.has("proxy") ? editable("proxy", mixed, each((r) => (r.proxy_protocol ? `v${r.proxy_protocol}` : "off"))) : undefined;
+      case "limit": return g.mixed.has("limit") ? editable("limit", mixed, each((r) => fmtLimit(r.rate_limit_kbps) || "不限")) : undefined;
+      // 配额按节点各算各的，组行只显示合计流量，悬停看各节点
+      case "traffic": return editable("quota", <span className="font-mono">↑{short(g.up)} ↓{short(g.down)}</span>, each(trafficText));
+      case "conns": return plain(<span className="font-mono">{g.conns}<span className="text-muted-foreground">/{g.udp}</span></span>, each((r) => `TCP ${r.stats?.conns || 0}, UDP ${r.stats?.udp || 0}`));
+      case "latency": {
+        const rtts = each((r) => (r.probe?.ok ? `${r.probe.ms} ms` : issueReason(r)));
+        if (g.label && (layout.merged.has("state") || g.issues.length)) return plain(<span className={toneText[g.tone]}>{g.label}</span>, g.detail || rtts);
+        return plain(g.rtt ? <span className={cn("font-mono", g.rttTone !== "success" && toneText[g.rttTone])}>{g.rtt}</span> : <span className="text-muted-foreground/40">-</span>, rtts);
+      }
+      case "state": return plain(g.label && <span className={toneText[g.tone]}>{g.label}</span>, g.detail || undefined);
+    }
+    return undefined;
+  };
+
+  const tagCell = (row: RuleRow) => {
+    const { id, rule: r, group: g, child } = row;
+    const st = ruleState(r), n = g || child ? 0 : groupSize(r);
+    if (g) return (
       <div data-edit="remark" className="group/cell relative flex h-[31px] min-w-0 items-center gap-1.5 px-1.5">
+        <span title={g.label || "运行中"} className="flex"><StatusDot tone={g.tone} className="[&>span]:h-1.5 [&>span]:w-1.5 h-1.5 w-1.5" /></span>
+        <span className="max-w-full shrink-0 truncate font-medium" title={g.name}>{g.name}</span>
+        <span className="shrink-0 rounded border px-1 text-[10px] leading-4 text-muted-foreground" title={row.tags.length < g.members.length ? `${row.tags.length} 条符合筛选` : undefined}>{row.tags.length < g.members.length ? `${row.tags.length}/${g.members.length}` : `×${g.members.length}`}</span>
+        <span className="min-w-0 truncate text-[11px] text-muted-foreground" title={r.remark}>{r.remark}</span>
+        <button type="button" data-stop tabIndex={-1} aria-label={`编辑 ${nameOf(row)} remark`} title="备注" onClick={() => startEdit(id, "remark")}
+          className="absolute right-0 top-1.5 hidden h-5 w-5 place-items-center rounded border bg-popover text-muted-foreground hover:text-foreground group-hover/cell:grid"><Pencil className="h-3 w-3" /></button>
+        {editor(row, "remark")}
+      </div>
+    );
+    return (
+      <div data-edit="remark" className={cn("group/cell relative flex h-[31px] min-w-0 items-center gap-1.5 px-1.5", child && "pl-5")}>
         <span title={st.label} className="flex"><StatusDot tone={r.probe && !r.probe.ok && !r.probe.soft && st.group === "running" ? "warning" : st.tone} className="[&>span]:h-1.5 [&>span]:w-1.5 h-1.5 w-1.5" /></span>
         <span className="max-w-full shrink-0 truncate font-medium" title={r.tag}>{r.tag}</span>
         {n > 1 && <span className="shrink-0 rounded border px-1 text-[10px] leading-4 text-muted-foreground" title={`组 ${r.group}`}>组×{n}</span>}
-        <span className="min-w-0 truncate text-[11px] text-muted-foreground" title={r.remark}>{r.remark}</span>
-        <button type="button" data-stop tabIndex={-1} aria-label={`编辑 ${r.tag} remark`} title="备注" onClick={() => startEdit(r.tag, "remark")}
+        <span className="min-w-0 truncate text-[11px] text-muted-foreground" title={r.remark}>{!child && r.remark}</span>
+        <button type="button" data-stop tabIndex={-1} aria-label={`编辑 ${r.tag} remark`} title="备注" onClick={() => startEdit(id, "remark")}
           className="absolute right-0 top-1.5 hidden h-5 w-5 place-items-center rounded border bg-popover text-muted-foreground hover:text-foreground group-hover/cell:grid"><Pencil className="h-3 w-3" /></button>
-        {editor(r, "remark")}
+        {editor(row, "remark")}
       </div>
     );
   };
@@ -241,28 +296,29 @@ export function RulesTable(p: TableProps) {
     <div ref={ref} className="overflow-auto overscroll-contain" style={{ maxHeight: box.max }}>
       {rows.length === 0 ? p.empty : compact ? (
         <ul className="divide-y text-xs">
-          {rows.map((r) => {
-            const st = ruleState(r);
+          {rows.map((row) => {
+            const { id, rule: r, group: g } = row, st = ruleState(r), open = !!g && p.expanded.has(id);
             return (
-              <li key={r.tag} data-row={r.tag} className={cn(p.selected.has(r.tag) && "bg-primary/10")} {...rowHandlers(r)}>
-                <div className="flex items-center gap-1 py-1 pl-2 pr-1">
-                  <span data-stop className="-my-1 grid h-11 w-7 shrink-0 place-items-center">{check(r)}</span>
+              <li key={id} data-row={id} aria-expanded={g ? open : undefined} className={cn(picked(row) && "bg-primary/10", row.child && "bg-muted/30")} {...rowHandlers(row)}>
+                <div className={cn("flex items-center gap-1 py-1 pl-2 pr-1", row.child && "pl-5")}>
+                  <span data-stop className="-my-1 grid h-11 w-7 shrink-0 place-items-center">{check(row)}</span>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
-                      <StatusDot tone={st.tone} />
-                      <span className="truncate font-medium">{r.tag}</span>
-                      {groupSize(r) > 1 && <span className="shrink-0 text-[10px] text-muted-foreground">组×{groupSize(r)}</span>}
-                      <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">{r.remark}</span>
-                      <span className={cn("max-w-[45%] shrink-0 truncate font-mono text-[11px]", toneText[st.group === "running" ? probeView(r)?.tone || "secondary" : st.tone])}>
-                        {st.group !== "running" ? st.label : r.probe ? (r.probe.ok ? `${r.probe.ms} ms` : probeReason(r.probe.err) || probeView(r)?.label) : ""}
+                      {g && <ChevronRight className={cn("h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform", open && "rotate-90")} />}
+                      <StatusDot tone={g ? g.tone : st.tone} />
+                      <span className="truncate font-medium">{g ? g.name : r.tag}</span>
+                      {g ? <span className="shrink-0 text-[10px] text-muted-foreground">{row.tags.length < g.members.length ? `${row.tags.length}/${g.members.length}` : `×${g.members.length}`}</span> : !row.child && groupSize(r) > 1 && <span className="shrink-0 text-[10px] text-muted-foreground">组×{groupSize(r)}</span>}
+                      <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">{!row.child && r.remark}</span>
+                      <span className={cn("max-w-[45%] shrink-0 truncate font-mono text-[11px]", toneText[g ? (g.label ? g.tone : g.rttTone) : st.group === "running" ? probeView(r)?.tone || "secondary" : st.tone])}>
+                        {g ? g.label || g.rtt : st.group !== "running" ? st.label : r.probe ? (r.probe.ok ? `${r.probe.ms} ms` : probeReason(r.probe.err) || probeView(r)?.label) : ""}
                       </span>
                     </div>
                     <div className="mt-0.5 flex gap-1.5 font-mono text-[11px] text-muted-foreground">
-                      <span className="shrink-0">{r.node_name}</span><span className="shrink-0 text-foreground">{fmtListen(r)}</span><span>→</span>
-                      <span className="min-w-0 truncate text-foreground">{fmtTarget(r)}</span>{!!r.proxy_protocol && <span className="shrink-0 text-info">v{r.proxy_protocol}</span>}
+                      <span className="shrink-0">{g ? `${g.members.length} 节点` : r.node_name}</span><span className="shrink-0 text-foreground">{g?.mixed.has("listen") ? "多值" : fmtListen(r)}</span><span>→</span>
+                      <span className="min-w-0 truncate text-foreground">{g?.mixed.has("target") ? "多值" : fmtTarget(r)}</span>{!!r.proxy_protocol && <span className="shrink-0 text-info">v{r.proxy_protocol}</span>}
                     </div>
                   </div>
-                  <span data-stop className="flex shrink-0 [&_button]:h-8 [&_button]:w-8">{actions(r)}</span>
+                  <span data-stop className="flex shrink-0 [&_button]:h-8 [&_button]:w-8">{actions(row)}</span>
                 </div>
               </li>
             );
@@ -270,7 +326,7 @@ export function RulesTable(p: TableProps) {
         </ul>
       ) : (
         <table className="table-fixed border-separate border-spacing-0 text-xs" style={{ width: layout.total || "100%" }}>
-          <colgroup><col style={{ width: 46 }} /><col style={{ width: layout.width.tag }} />{layout.cols.map((k) => <col key={k} style={{ width: layout.width[k] }} />)}<col style={{ width: 54 }} /></colgroup>
+          <colgroup><col style={{ width: 46 }} /><col style={{ width: layout.width.tag }} />{layout.cols.map((k) => <col key={k} style={{ width: layout.width[k] }} />)}<col style={{ width: 78 }} /></colgroup>
           <thead className="sticky top-0 z-40 text-[11px] text-muted-foreground [&_th]:border-b [&_th]:bg-muted">
             <tr>
               <th className="p-0 pl-2 text-left"><Checkbox checked={p.allChecked} onCheckedChange={p.onSelectAll} aria-label="全选" className="h-3.5 w-3.5 rounded-[4px]" /></th>
@@ -280,26 +336,26 @@ export function RulesTable(p: TableProps) {
             </tr>
           </thead>
           <tbody>
-            {rows.map((r) => {
-              const open = p.expanded.has(r.tag);
+            {rows.map((row) => {
+              const { id, rule: r, group: g, child } = row, open = p.expanded.has(id), sel = picked(row);
               return (
-                <Fragment key={r.tag}>
+                <Fragment key={id}>
                   <tr
-                    data-row={r.tag} aria-selected={p.selected.has(r.tag)} {...rowHandlers(r)}
-                    className={cn("group/row h-[31px] cursor-default scroll-mt-7 hover:bg-muted/50 [&>td]:border-b [&>td]:p-0", p.selected.has(r.tag) && "bg-primary/10 hover:bg-primary/15",
-                      p.active === r.tag && "[&>td:first-child]:shadow-[inset_2px_0_0_hsl(var(--primary))] bg-muted/40", r.desired_state === "stopped" && "text-muted-foreground")}
+                    data-row={id} aria-selected={sel === true} {...rowHandlers(row)}
+                    className={cn("group/row h-[31px] cursor-default scroll-mt-7 hover:bg-muted/50 [&>td]:border-b [&>td]:p-0", child && "bg-muted/20", sel && "bg-primary/10 hover:bg-primary/15",
+                      p.active === id && "[&>td:first-child]:shadow-[inset_2px_0_0_hsl(var(--primary))] bg-muted/40", (g ? g.stopped === g.members.length : r.desired_state === "stopped") && "text-muted-foreground")}
                   >
                     <td data-stop>
                       <div className="flex items-center gap-0.5 pl-2">
-                        {check(r)}
-                        <button type="button" aria-expanded={open} aria-label={`详情 ${r.tag}`} onClick={() => p.onExpand(r.tag)} className="grid h-6 w-5 place-items-center rounded text-muted-foreground hover:text-foreground"><ChevronRight className={cn("h-3.5 w-3.5 transition-transform", open && "rotate-90")} /></button>
+                        {check(row)}
+                        <button type="button" aria-expanded={open} aria-label={g ? `展开 ${nameOf(row)}` : `详情 ${r.tag}`} onClick={() => p.onExpand(id)} className="grid h-6 w-5 place-items-center rounded text-muted-foreground hover:text-foreground"><ChevronRight className={cn("h-3.5 w-3.5 transition-transform", open && "rotate-90")} /></button>
                       </div>
                     </td>
-                    <td>{tagCell(r)}</td>
-                    {layout.cols.map((k) => <td key={k} className={k === "traffic" ? "relative" : undefined}>{cell(r, k)}</td>)}
-                    <td data-stop><div className="flex justify-end pr-1">{actions(r)}</div></td>
+                    <td>{tagCell(row)}</td>
+                    {layout.cols.map((k) => <td key={k} className={k === "traffic" ? "relative" : undefined}>{cell(row, k)}</td>)}
+                    <td data-stop><div className="flex justify-end pr-1">{actions(row)}</div></td>
                   </tr>
-                  {open && <tr><td colSpan={layout.cols.length + 3} className="border-b bg-muted/30 p-0 pl-10"><RuleDetail rule={r} node={p.nodeMap.get(r.node_id)} members={members(r)} /></td></tr>}
+                  {open && !g && <tr><td colSpan={layout.cols.length + 3} className="border-b bg-muted/30 p-0 pl-10"><RuleDetail rule={r} node={p.nodeMap.get(r.node_id)} members={members(r)} /></td></tr>}
                 </Fragment>
               );
             })}
