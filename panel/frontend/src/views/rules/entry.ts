@@ -10,8 +10,9 @@ export function ruleEntry(r: Rule, node?: NodeInfo) {
     : entryAddress(r.listen_ip, r.listen_port, node?.address);
 }
 
-export async function copyEntry(r: Rule, node?: NodeInfo) {
-  const addr = ruleEntry(r, node);
-  if (!addr) { toast.warning(`节点 ${r.node_name} 未设置入口地址，在节点页编辑`); return; }
-  await copyText(addr);
+// 规则组传全部成员：去重后每行一个地址
+export async function copyEntry(rules: Rule[], nodes: Map<number, NodeInfo>) {
+  const addrs = [...new Set(rules.map((r) => ruleEntry(r, nodes.get(r.node_id))).filter(Boolean))];
+  if (!addrs.length) { toast.warning(`节点 ${rules.map((r) => r.node_name).join("、")} 未设置入口地址，在节点页编辑`); return; }
+  await copyText(addrs.join("\n"));
 }

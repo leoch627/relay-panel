@@ -4,6 +4,7 @@ import { errMsg, type Rule } from "@/api";
 import { cn } from "@/lib/utils";
 import { isHalted } from "@/lib/ruleState";
 import type { RulePatch } from "@/lib/rulePatch";
+import { summarizeGroup } from "@/lib/ruleGroups";
 import { editImpact, editText, groupMembers, listenConflict, parseEdit, type EditField } from "@/lib/ruleEdit";
 
 const WIDTH: Record<EditField, string> = { listen: "w-52", target: "w-80", remark: "w-60", limit: "w-44", quota: "w-44", proxy: "w-44" };
@@ -34,8 +35,11 @@ export function InlineEdit({ rule, rules, field, onSave, onClose, onTab, dirtyRe
   const quota = parsed.patch.traffic_quota_bytes;
   const lifts = quota !== undefined && (quota === 0 || quota > rule.traffic_quota_bytes) &&
     members.some((m) => isHalted(m) && (m.desired_state || "running") === "running");
+  // 整组会统一成代表成员的配置，成员之间本来就不一致时要说明
+  const drift = members.length > 1 && summarizeGroup(rule.group!, members).mixed.size > 0;
   const hints = [
     parsed.note,
+    drift && `组内配置不一致，保存后统一为 ${rule.tag} 的配置`,
     members.length > 1 && `同步 ${members.length} 节点`,
     lifts && "解除超额并启动",
   ].filter(Boolean);
